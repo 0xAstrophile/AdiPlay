@@ -61,6 +61,12 @@ uploaded anywhere, and there is no account to create.
 - **Sleep timer**, shuffle, repeat (all / one), and a full queue you can
   reorder, clear, and jump around in.
 - **Media keys** and Windows notifications on track change.
+- **5-band equalizer** with presets and custom sliders, plus conservative
+  **volume normalization** with an anti-clipping limiter (on by default).
+- **Podcasts** (subscribe by RSS URL, resume episodes) and **local music**
+  (scan folders or drag files in: MP3/M4A/AAC/FLAC/WAV/OGG).
+- **Wide prefetch** warms queue/radio/search tracks in the background
+  (data-saver aware); Settings shows measured click-to-sound latency.
 - **Picture-in-picture** floating mini player and a full-screen focus mode.
 
 ### Discovery
@@ -83,6 +89,9 @@ uploaded anywhere, and there is no account to create.
   artists, with a shareable summary card.
 - **Backup & restore** as JSON, compatible with earlier AdiPlay versions,
   plus automatic migration of library data from AdiPlay v2.9.9.
+- **Library sync** — LAN pairing with a one-time code, password-encrypted
+  export/import, and an optional self-hosted relay that only ever sees the
+  encrypted envelope.
 
 ### Lyrics & sharing
 
@@ -90,12 +99,19 @@ uploaded anywhere, and there is no account to create.
   and a full-screen lyrics view.
 - **Share cards** — generate a 1080×1350 PNG card (cover, title, artist) or
   a lyrics card, copy it to the clipboard, save it, or share the track link.
+- **Lyrics romanization** (offline: Hangul, kana, Cyrillic, Greek, Arabic
+  and more) and optional **translation** to Indonesian or English.
 
 ### Interface
 
 - Spotify-inspired layout: sidebar, now-playing panel, and mini player,
   with gradients and colors derived from the current cover art.
-- Light and dark themes, accent color choices.
+- Light and dark themes, accent color choices, and **declarative JSON
+  themes** (color-only files, validated, with contrast warnings).
+- Optional integrations with **your own** credentials: **Discord Rich
+  Presence**, **Last.fm** scrobbling, **DLNA/Chromecast** casting, and
+  **AudD** song recognition from the microphone. See
+  [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 - Smooth animations throughout (click feedback, cover transitions,
   play/pause morph, panel slides), with a **reduce-motion** setting.
 - Every button and menu is functional — no placeholders.
@@ -132,6 +148,18 @@ Download the latest build from
 > The executable is not code-signed yet, so Windows SmartScreen may warn on
 > first run. Choose **More info → Run anyway** if you trust the download
 > source (this repository's Releases page).
+
+### Windows — MSI / MSIX
+
+Prefer MSI? Download `AdiPlay-Native.msi` instead — same app, per-user
+install, no administrator rights, silent install supported
+(`msiexec /i AdiPlay-Native.msi /quiet`). Pick **one** installer
+(Setup.exe or MSI), not both.
+
+`AdiPlay-Native.msix` is the Microsoft Store package form. The release
+asset is unsigned (that is the form the Store accepts and re-signs), so
+Windows will not install it directly; sideloading needs a signed copy.
+Details: [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ### Windows — Portable
 

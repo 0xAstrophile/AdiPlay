@@ -4,6 +4,53 @@ All notable changes to AdiPlay are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-25
+
+### Added
+
+- **Equalizer + volume normalization** — 5-band EQ with 10 presets and
+  custom sliders, applied live; normalization is on by default with a
+  conservative +4 dB boost cap and an anti-clipping limiter.
+- **Podcasts** — subscribe by RSS URL, stream episodes, resume where you
+  left off. **Local music** — scan folders (or drag files in) and play
+  MP3/M4A/AAC/FLAC/WAV/OGG from disk.
+- **Lyrics romanization + translation** — offline romanization for
+  Hangul, kana, Cyrillic, Greek, Arabic and more; optional Indonesian /
+  English translation with per-track caching.
+- **Wrapped statistics** — period filter, streak, active days, peak hour,
+  weekday/hour patterns, discoveries, longest session, repeat rate.
+- **Wide prefetch + click latency measurement** — queue/radio/search/home
+  tracks are warmed in the background (data-saver aware); Settings shows
+  measured click-to-sound last/median/p95.
+- **Library sync** — LAN pairing with a one-time code, password-encrypted
+  export/import, and an optional self-hosted relay that only ever sees
+  the encrypted envelope. Secrets never sync.
+- **Declarative JSON themes** — color-only theme files with validation,
+  contrast warnings, and no code/CSS/URL keys accepted.
+- **Discord Rich Presence** with your own Discord application Client ID,
+  and **Last.fm** scrobbling with your own API key (secrets kept in a
+  DPAPI-protected vault on Windows).
+- **DLNA + Chromecast casting** — real SSDP/mDNS discovery and playback
+  control; nothing is listed that did not answer on your network.
+- **Song recognition** from the microphone via AudD with your own token.
+- **MSI installer** (`AdiPlay-Native.msi`, WiX): per-user install,
+  Desktop/Start Menu shortcuts, in-place major upgrades.
+- **MSIX package** (`AdiPlay-Native.msix`): full-trust desktop-bridge
+  package ready for Microsoft Store submission (unsigned, with
+  Partner Center identity values) or signed sideloading.
+- Release workflow now also builds and verifies the MSI/MSIX, and can
+  be run manually as a dry run that publishes nothing.
+- Packaging documentation: [docs/PACKAGING.md](docs/PACKAGING.md)
+  (MSI/MSIX builds, Store submission, Actions billing-lock recovery).
+- Android companion APK source bumped to v3.2.0 (versionCode 320);
+  the signed APK in this release is still v3.1.3 until it is re-signed
+  with the original keystore.
+
+### Changed
+
+- Visual tokens aligned to v2.9.9: 12px panel radius, lyric alpha scale
+  (past/active/upcoming), card hover shadows.
+
 ## [3.1.3] - 2026-12-25
 
 ### Added

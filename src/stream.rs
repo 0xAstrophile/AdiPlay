@@ -14,7 +14,7 @@
 //      resolve berlapis tanpa alt lagi, client ditambah "|ALT").
 // Cache stream 30 menit LRU 120 + dedupe inflight, visitorData dipanen
 // dari respons player (cadangan search WEB_REMIX) dan dihangatkan saat
-// server hidup, prefetch menghangatkan 16KB pertama.
+// server hidup, prefetch menghangatkan 64KB pertama.
 //
 // Penyimpangan terpaksa dari JS (blocking threads, bukan async):
 // - Tidak ada AbortController: thread yang kalah lomba dibiarkan selesai
@@ -991,16 +991,17 @@ pub fn handle_prefetch(
         Ok(s) => s,
         Err(e) => return (502, json!({"ok": false, "error": e})),
     };
-    // Hangatkan CDN dengan 16KB pertama agar play/skip mulai seketika.
+    // Hangatkan CDN dengan 64KB pertama (init fMP4 + segmen awal)
+    // agar play/skip mulai seketika tanpa menunggu chunk pertama utuh.
     let warm: String;
     match http::get_stream(
         &s.url,
-        &[("User-Agent", s.ua.as_str()), ("Range", "bytes=0-16383")],
+        &[("User-Agent", s.ua.as_str()), ("Range", "bytes=0-65535")],
         6000,
     ) {
         Ok((status, _headers, mut reader)) => {
             let mut buf = Vec::new();
-            let _ = reader.by_ref().take(16384).read_to_end(&mut buf);
+            let _ = reader.by_ref().take(65536).read_to_end(&mut buf);
             if status == 403 || status == 404 || status == 410 {
                 invalidate(vid, low, &[]);
                 return match resolve(vid, low, &[], title, artist) {

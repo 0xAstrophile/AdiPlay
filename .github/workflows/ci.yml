@@ -67,3 +67,64 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked
+
+  packaging:
+    name: packaging files (WiX/MSIX sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Validate packaging sources
+        run: |
+          python3 -m py_compile \
+            packaging/build-msi.py \
+            packaging/build-msix.py \
+            packaging/verify-packages.py \
+            packaging/msix/generate-assets.py
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          # Both package definitions must be well-formed XML.
+          for path in ("packaging/wix/AdiPlay.wxs",
+                       "packaging/wix/AdiPlay.v3.wxs",
+                       "packaging/msix/AppxManifest.xml"):
+              ElementTree.parse(path)
+              print(f"XML OK: {path}")
+
+          # Every MSIX logo variant must exist at its declared size.
+          expected = {
+              "StoreLogo.png": (50, 50),
+              "Square44x44Logo.png": (44, 44),
+              "Square71x71Logo.png": (71, 71),
+              "Square150x150Logo.png": (150, 150),
+              "Square310x310Logo.png": (310, 310),
+              "Wide310x150Logo.png": (310, 150),
+          }
+          assets = Path("packaging/msix/Assets")
+          for name, size in expected.items():
+              data = (assets / name).read_bytes()
+              actual = struct.unpack(">II", data[16:24])
+              assert data[:8] == b"\x89PNG\r\n\x1a\n" and actual == size, (name, actual)
+              print(f"PNG OK: {name} {actual[0]}x{actual[1]}")
+          variants = list(assets.glob("*.png"))
+          assert len(variants) >= 40, len(variants)
+          print(f"{len(variants)} MSIX logo files present")
+
+          # The WiX UpgradeCode is the product's permanent identity.
+          wxs = Path("packaging/wix/AdiPlay.wxs").read_text(encoding="utf-8")
+          assert 'UpgradeCode="DFC42A9F-0E38-42DF-AFCF-16B8B5508E27"' in wxs
+          print("WiX UpgradeCode pinned")
+
+          # The v5 (Windows) and v3 (Linux/wixl) WiX sources must describe
+          # the same product: identical UpgradeCode + component GUIDs.
+          import re
+          guids = lambda text: set(re.findall(
+              r'(?:UpgradeCode|Guid)="([0-9A-Fa-f-]{36})"', text))
+          wxs_v3 = Path("packaging/wix/AdiPlay.v3.wxs").read_text(encoding="utf-8")
+          assert guids(wxs) == guids(wxs_v3) and len(guids(wxs)) == 4
+          print("WiX v5/v3 GUIDs in sync")
+          PY

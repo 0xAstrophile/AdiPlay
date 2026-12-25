@@ -133,6 +133,35 @@ pub struct DownloadMeta {
     pub status: String,
 }
 
+/// Episode podcast tersimpan (cache feed RSS).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PodcastEpisodeStore {
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub audio_url: String,
+    #[serde(default)] pub published: String,
+    #[serde(default)] pub duration_secs: f64,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub guid: String,
+}
+/// Langganan podcast RSS.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PodcastSub {
+    #[serde(default)] pub url: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub image: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub episodes: Vec<PodcastEpisodeStore>,
+}
+/// Satu putaran dengar untuk Wrapped (detik terakumulasi saat bunyi).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ListenEventStore {
+    #[serde(default)] pub ts: u64,
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub artist: String,
+    #[serde(default)] pub secs: f64,
+}
+
 /// Ringkasan profil/statistik seperti kartu di viewStats + profil v2.9.9.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileStats {
@@ -254,11 +283,67 @@ pub struct Store {
     /// Posisi jendela melayang (`smw_fw_pos` {l,t}) bila UI memakainya.
     #[serde(default)]
     pub fw_pos: Option<[f32; 2]>,
+    // ---- bagian A: EQ/normalisasi, lirik, podcast, lokal, Wrapped ----
+    /// Gain EQ 5 band (dB, -12..12). Default datar = aman.
+    #[serde(default)]
+    pub eq_gains: [f32; 5],
+    #[serde(default = "def_eq_preset")]
+    pub eq_preset: String,
+    /// Normalisasi volume antar lagu (default NYALA, boost maks +4 dB,
+    /// limiter ceiling 0,89 — lihat core_a::AudioProcessor).
+    #[serde(default = "def_true")]
+    pub normalize: bool,
+    #[serde(default)]
+    pub lyric_romanize: bool,
+    /// "" mati | "id" | "en"
+    #[serde(default)]
+    pub lyric_translate: String,
+    /// Cache terjemahan per "<id>|<lang>".
+    #[serde(default)]
+    pub lyric_translations: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub podcasts: Vec<PodcastSub>,
+    /// Posisi lanjut episode podcast per id episode (detik).
+    #[serde(default)]
+    pub podcast_positions: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub local_folders: Vec<String>,
+    #[serde(default)]
+    pub local_tracks: Vec<Track>,
+    #[serde(default)]
+    pub listen_events: Vec<ListenEventStore>,
+    /// Sampel latensi klik->bunyi pertama (ms), maks 50 terakhir.
+    #[serde(default)]
+    pub click_latency_ms: Vec<u64>,
+    /// Prefetch luas (antrean/radio/beranda/cari). Hemat data membatasinya.
+    #[serde(default = "def_true")]
+    pub prefetch_wide: bool,
     /// Sudah pernah migrasi otomatis dari WebView2 Tauri v2.9.9.
     #[serde(default)]
     pub migrated_from_tauri: bool,
     #[serde(default)]
     pub migrated_at: u64, // detik epoch
+
+    // ---- integrasi (item 8,10-14; rahasia TIDAK di sini, lihat vault) ----
+    /// Nama tema JSON deklaratif aktif ("" = bawaan terang/gelap+aksen).
+    #[serde(default)]
+    pub theme_name: String,
+    /// URL relay sinkron milik pengguna (opsional, "" = mati).
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub discord_enabled: bool,
+    /// Client ID aplikasi Discord milik pengguna (bukan rahasia).
+    #[serde(default)]
+    pub discord_client_id: String,
+    /// Kunci aset gambar besar di aplikasi Discord pengguna (opsional).
+    #[serde(default)]
+    pub discord_large_image: String,
+    #[serde(default)]
+    pub lastfm_enabled: bool,
+    /// Sidik jari sertifikat Chromecast terakhir (TOFU), per host.
+    #[serde(default)]
+    pub cast_fingerprints: BTreeMap<String, String>,
 }
 fn def_true() -> bool { true }
 fn def_vol() -> f32 { 1.0 }
@@ -266,6 +351,7 @@ fn def_crossfade() -> u8 { 5 }
 fn def_speed() -> f32 { 1.0 }
 fn def_lib_sort() -> String { "recent".into() }
 fn def_lib_filter() -> String { "all".into() }
+fn def_eq_preset() -> String { "Datar".into() }
 impl Default for Store {
     fn default() -> Self {
         Store { favorites: vec![], playlists: vec![], downloads: vec![], history: vec![],
@@ -279,7 +365,17 @@ impl Default for Store {
             lib_filter: def_lib_filter(), download_meta: BTreeMap::new(),
             lyric_offset_global: 0.0, lyric_offsets: BTreeMap::new(),
             lib_collapsed: false, fw_pos: None,
-            migrated_from_tauri: false, migrated_at: 0 }
+            eq_gains: [0.0; 5], eq_preset: def_eq_preset(), normalize: true,
+            lyric_romanize: false, lyric_translate: String::new(),
+            lyric_translations: BTreeMap::new(), podcasts: vec![],
+            podcast_positions: BTreeMap::new(), local_folders: vec![],
+            local_tracks: vec![], listen_events: vec![], click_latency_ms: vec![],
+            prefetch_wide: true,
+            migrated_from_tauri: false, migrated_at: 0,
+            theme_name: String::new(), relay_url: String::new(),
+            discord_enabled: false, discord_client_id: String::new(),
+            discord_large_image: String::new(), lastfm_enabled: false,
+            cast_fingerprints: BTreeMap::new() }
     }
 }
 
@@ -346,6 +442,15 @@ impl Store {
         self.history.sort_by(|a, b| b.last.cmp(&a.last));
         self.history.truncate(HISTORY_MAX);
         self.bump_stat_play(t);
+        if !t.id.is_empty() {
+            self.listen_events.push(ListenEventStore {
+                ts: now, id: t.id.clone(), title: t.title.clone(),
+                artist: t.artist.clone(), secs: 0.0 });
+            if self.listen_events.len() > 5000 {
+                let drop = self.listen_events.len() - 5000;
+                self.listen_events.drain(..drop);
+            }
+        }
     }
     fn bump_stat_play(&mut self, t: &Track) {
         if t.id.is_empty() { return; }
@@ -365,6 +470,40 @@ impl Store {
             ..Default::default()
         });
         e.secs += secs;
+        let now = now_secs();
+        if let Some(ev) = self.listen_events.iter_mut().rev()
+            .find(|ev| ev.id == t.id && now.saturating_sub(ev.ts) < 6 * 3600) {
+            ev.secs += secs;
+            if ev.title.is_empty() { ev.title = t.title.clone(); }
+            if ev.artist.is_empty() { ev.artist = t.artist.clone(); }
+        } else {
+            self.listen_events.push(ListenEventStore {
+                ts: now, id: t.id.clone(), title: t.title.clone(),
+                artist: t.artist.clone(), secs });
+        }
+    }
+    /// Kejadian dengar untuk Wrapped; store lama tanpa events disintesis
+    /// dari stats (satu kejadian per lagu, ts = terakhir diputar).
+    pub fn wrapped_events(&self) -> Vec<crate::core_a::ListenEvent> {
+        if !self.listen_events.is_empty() {
+            return self.listen_events.iter().map(|e| crate::core_a::ListenEvent {
+                ts: e.ts, id: e.id.clone(), title: e.title.clone(),
+                artist: e.artist.clone(), secs: e.secs }).collect();
+        }
+        self.stats.iter().filter(|(_, s)| s.secs > 0.0).map(|(id, s)| {
+            crate::core_a::ListenEvent {
+                ts: if s.last_ms > 0 { s.last_ms / 1000 } else { now_secs() },
+                id: id.clone(), title: s.title.clone(), artist: s.artist.clone(),
+                secs: s.secs }
+        }).collect()
+    }
+    pub fn record_click_latency(&mut self, ms: u64) {
+        if ms == 0 || ms > 120_000 { return; }
+        self.click_latency_ms.push(ms);
+        if self.click_latency_ms.len() > 50 {
+            let drop = self.click_latency_ms.len() - 50;
+            self.click_latency_ms.drain(..drop);
+        }
     }
 
     // ---- saved (album/artis/playlist) ----

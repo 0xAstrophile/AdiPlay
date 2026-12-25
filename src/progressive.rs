@@ -38,7 +38,7 @@
 use rodio::{OutputStream, Sink, Source};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -258,6 +258,35 @@ impl PcmStore {
     }
 }
 
+// ------------------------------------------- EQ + normalisasi (core_a)
+/// Pengaturan audio bersama semua deck; diubah dari UI tanpa restart sink.
+pub struct AudioSettings {
+    gains_bits: [AtomicU32; 5],
+    normalize: AtomicBool,
+    version: AtomicU64,
+}
+impl AudioSettings {
+    fn new() -> Arc<AudioSettings> {
+        Arc::new(AudioSettings {
+            gains_bits: Default::default(),
+            normalize: AtomicBool::new(true),
+            version: AtomicU64::new(1),
+        })
+    }
+    fn set(&self, gains: [f32; 5], normalize: bool) {
+        for (i, g) in gains.iter().enumerate() {
+            self.gains_bits[i].store(crate::core_a::clamp_eq_gain(*g).to_bits(), Ordering::Relaxed);
+        }
+        self.normalize.store(normalize, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+    fn gains(&self) -> [f32; 5] {
+        let mut g = [0.0f32; 5];
+        for i in 0..5 { g[i] = f32::from_bits(self.gains_bits[i].load(Ordering::Relaxed)); }
+        g
+    }
+}
+
 // ------------------------------------------------------------- RingSource
 
 /// rodio Source yang membaca PCM dari PcmStore mengikuti kursor frame
@@ -311,6 +340,9 @@ impl Source for RingSource {
 struct WsolaSource {
     inner: RingSource,
     speed: Arc<std::sync::atomic::AtomicU32>,
+    audio: Arc<AudioSettings>,
+    processor: crate::core_a::AudioProcessor,
+    audio_version: u64,
     in_buf: std::collections::VecDeque<[i16; 2]>,
     out_buf: std::collections::VecDeque<i16>,
     prev_tail: Vec<[f32; 2]>,
@@ -320,8 +352,24 @@ struct WsolaSource {
 }
 impl WsolaSource {
     fn new(inner: RingSource, speed: Arc<std::sync::atomic::AtomicU32>) -> Self {
-        WsolaSource { inner, speed, in_buf: Default::default(), out_buf: Default::default(),
+        Self::with_audio(inner, speed, AudioSettings::new())
+    }
+    fn with_audio(inner: RingSource, speed: Arc<std::sync::atomic::AtomicU32>,
+                  audio: Arc<AudioSettings>) -> Self {
+        let processor = crate::core_a::AudioProcessor::new(
+            inner.sample_rate, audio.gains(), audio.normalize.load(Ordering::Relaxed));
+        let audio_version = audio.version.load(Ordering::Relaxed);
+        WsolaSource { inner, speed, audio, processor, audio_version,
+            in_buf: Default::default(), out_buf: Default::default(),
             prev_tail: Vec::new(), analysis_pos: 0.0, input_eof: false, flushed: false }
+    }
+    fn refresh_audio(&mut self) {
+        let v = self.audio.version.load(Ordering::Relaxed);
+        if v != self.audio_version {
+            self.audio_version = v;
+            self.processor.set_gains(self.audio.gains());
+            self.processor.normalize = self.audio.normalize.load(Ordering::Relaxed);
+        }
     }
     fn cur_speed(&self) -> f32 {
         f32::from_bits(self.speed.load(Ordering::Relaxed)).clamp(0.5, 2.0)
@@ -329,9 +377,13 @@ impl WsolaSource {
     fn pull_frame(&mut self) -> Option<[i16; 2]> {
         let ch = self.inner.channels.max(1) as usize;
         let a = self.inner.next()?;
-        if ch == 1 { return Some([a, a]); }
-        let b = self.inner.next().unwrap_or(a);
-        Some([a, b])
+        let frame = if ch == 1 { [a, a] } else {
+            let b = self.inner.next().unwrap_or(a);
+            [a, b]
+        };
+        // EQ + normalisasi + limiter (core_a) sebelum time-stretch
+        self.refresh_audio();
+        Some(self.processor.process_i16(frame))
     }
     fn fill_input(&mut self, need: usize) {
         while self.in_buf.len() < need && !self.input_eof {
@@ -1316,6 +1368,7 @@ enum Cmd {
     CancelPreload,
     CrossfadeTo(ProgRequest, f32),
     SwitchQuality(ProgRequest),
+    Eq([f32; 5], bool),
     Stop,
 }
 
@@ -1339,6 +1392,7 @@ struct Engine {
     speed_bits: Arc<std::sync::atomic::AtomicU32>,
     crossfade_secs: f32,
     segments: Vec<(f64, f64)>,
+    audio: Arc<AudioSettings>,
     generation: u64,
     ended: bool,
     notice_error: String,
@@ -1369,9 +1423,9 @@ impl Engine {
             Ok(s) => {
                 s.set_volume(self.volume * deck.gain);
                 s.set_speed(1.0);
-                s.append(WsolaSource::new(RingSource { store: deck.store.clone(),
+                s.append(WsolaSource::with_audio(RingSource { store: deck.store.clone(),
                     cursor: deck.cursor.clone(), chan_idx: 0, channels: ch, sample_rate: sr },
-                    self.speed_bits.clone()));
+                    self.speed_bits.clone(), self.audio.clone()));
                 if deck.want_play { s.play(); } else { s.pause(); }
                 deck.sink = Some(s);
             }
@@ -1692,6 +1746,11 @@ impl ProgPlayer {
     /// posisi dipertahankan. Generation tidak naik.
     pub fn switch_quality(&self, req: ProgRequest) { self.send(Cmd::SwitchQuality(req)); }
     pub fn stop(&self) { self.send(Cmd::Stop); }
+    /// EQ 5 band (dB -12..12) + normalisasi aman; berlaku langsung
+    /// pada deck yang sedang bunyi tanpa restart sink.
+    pub fn set_eq(&self, gains: [f32; 5], normalize: bool) {
+        self.send(Cmd::Eq(gains, normalize));
+    }
 }
 
 impl Default for ProgPlayer { fn default() -> Self { Self::new() } }
@@ -1702,7 +1761,7 @@ fn run_engine(rx: Receiver<Cmd>, state: Arc<Mutex<ProgState>>) {
     let mut eng = Engine {
         stream, dummy, active: None, standby: None, pending: None,
         pending_fade: 0.0, pending_is_quality: false, fading_out: None, fade: None,
-        volume: 1.0, speed: 1.0, speed_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())), crossfade_secs: 0.0, segments: Vec::new(),
+        volume: 1.0, speed: 1.0, speed_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())), crossfade_secs: 0.0, segments: Vec::new(), audio: AudioSettings::new(),
         generation: 0, ended: false, notice_error: String::new(), last_tick: Instant::now(),
     };
     loop {
@@ -1781,6 +1840,7 @@ fn run_engine(rx: Receiver<Cmd>, state: Arc<Mutex<ProgState>>) {
                 eng.pending_fade = 0.15;
                 eng.pending_is_quality = true;
             }
+            Ok(Cmd::Eq(gains, normalize)) => eng.audio.set(gains, normalize),
             Ok(Cmd::Stop) => {
                 if let Some(mut d) = eng.active.take() { d.kill(); }
                 if let Some(mut d) = eng.standby.take() { d.kill(); }

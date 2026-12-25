@@ -176,6 +176,8 @@ Each release publishes:
 | Asset | What it is |
 | --- | --- |
 | `AdiPlay-Native-Setup.exe` | NSIS installer, per-user, no admin rights needed |
+| `AdiPlay-Native.msi` | WiX MSI installer, per-user (pick one installer) |
+| `AdiPlay-Native.msix` | MSIX package, unsigned/Store-ready unless a signing certificate is configured |
 | `AdiPlay-Native-Portable-vX.Y.Z.zip` | Portable build (single EXE inside) |
 | `AdiPlay-Native.exe` | Standalone executable |
 | `*.sha256` | SHA-256 checksum file per asset |
@@ -189,6 +191,24 @@ Get-FileHash .\AdiPlay-Native-Setup.exe -Algorithm SHA256
 
 and compare it with the matching `.sha256` file (format:
 `<hash>  <filename>`, the same format `sha256sum`/`md5sum` use).
+
+### Dry run (build without publishing)
+
+Actions → **Release** → **Run workflow** builds and verifies every
+package (EXE, NSIS, MSI, MSIX, portable ZIP, checksums) and keeps them
+as workflow artifacts for 30 days, but publishes nothing. Use it to
+test the pipeline without moving tags — for example as the first run
+after an Actions billing lock is lifted.
+
+### If Actions is billing-locked
+
+Jobs that fail in seconds with a billing annotation are an account
+billing lock, not a workflow problem. Standard runners are free for
+this public repository, so do not pay or add a card before checking
+**Settings → Billing & Licensing** and, if the charge is not
+recognisable, asking GitHub Support to review the lock. Step-by-step
+guide with a ready-to-send support message:
+[docs/PACKAGING.md](PACKAGING.md#if-actions-is-billing-locked-fix-it-without-paying).
 
 ## 6. Troubleshooting
 

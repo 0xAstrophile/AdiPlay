@@ -1,16 +1,29 @@
 # AdiPlay-Native release build for github.com/0xAstrophile/AdiPlay
 #
 # Pushing a version tag (for example v3.1.3) builds the real Windows MSVC
-# executable on a Windows runner, packages the NSIS installer and a portable
-# ZIP, writes SHA-256 and MD5 checksum files, and publishes everything as a
-# GitHub Release. Release notes come from the matching CHANGELOG.md section
-# when one exists, otherwise from the annotated tag message.
+# executable on a Windows runner, packages the NSIS installer, the WiX MSI,
+# the (unsigned, Store-ready) MSIX, and a portable ZIP, writes SHA-256 and
+# MD5 checksum files, and publishes everything as a GitHub Release. Release
+# notes come from the matching CHANGELOG.md section when one exists,
+# otherwise from the annotated tag message.
+#
+# The workflow can also be started manually (Actions > Release > Run
+# workflow) as a dry run: it builds and verifies every package and keeps
+# them as workflow artifacts, but publishes nothing. That is the safe way
+# to test the pipeline - for example right after an Actions billing lock
+# is lifted - without moving or recreating a tag. See docs/PACKAGING.md.
 name: Release
 
 "on":
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (dry run, publishes nothing). Leave empty to build the version in Cargo.toml."
+        required: false
+        type: string
 
 # Publishing a GitHub Release needs write access to repository contents.
 permissions:
@@ -36,13 +49,43 @@ jobs:
         uses: actions/checkout@v4
         with:
           # Full history so the annotated tag message is available for
-          # the release notes.
+          # the release notes. A manual dry run may name a tag to build;
+          # otherwise it builds the branch it was started from.
           fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag and publish mode
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+            $publish = 'true'
+          }
+          elseif ($env:INPUT_TAG) {
+            $tag = $env:INPUT_TAG
+            $publish = 'false'
+          }
+          else {
+            $cargoToml = Get-Content Cargo.toml -Raw
+            if ($cargoToml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+              throw 'Could not read the package version from Cargo.toml.'
+            }
+            $tag = "v$($Matches[1])"
+            $publish = 'false'
+          }
+          Write-Host "Building $tag (publish=$publish, event=$env:EVENT_NAME)."
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
 
       - name: Verify the tag matches the application version
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $version = $env:TAG -replace '^v', '' -replace '-native$', ''
           $cargoToml = Get-Content Cargo.toml -Raw
@@ -106,7 +149,7 @@ jobs:
       - name: Build AdiPlay-Native-Setup.exe (NSIS)
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $version = $env:TAG -replace '^v', ''
           # Keep the installer's DisplayVersion in sync with the tag without
@@ -133,10 +176,73 @@ jobs:
             throw "NSIS did not produce AdiPlay-Native-Setup.exe."
           }
 
+      - name: Install WiX Toolset 5.0.2 (MSI builder)
+        shell: pwsh
+        run: |
+          # Pinned to 5.0.2: WiX v6+ uses the OSMF EULA, v5 stays MIT.
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed with exit code $LASTEXITCODE." }
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE." }
+          wix --version
+
+      - name: Build AdiPlay-Native.msi (WiX, per-user)
+        shell: pwsh
+        run: |
+          & .\packaging\build-msi.ps1 `
+            -ExePath "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe" `
+            -OutFile "dist\AdiPlay-Native.msi"
+          if (-not (Test-Path "dist\AdiPlay-Native.msi")) {
+            throw "WiX did not produce dist\AdiPlay-Native.msi."
+          }
+
+      - name: Build AdiPlay-Native.msix (unsigned unless a signing certificate is configured)
+        shell: pwsh
+        env:
+          # Optional repository variables (Settings > Secrets and variables
+          # > Actions > Variables) with the Partner Center identity values,
+          # so the released MSIX is ready to upload to the Store as-is.
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+          # Optional secrets for a signed, sideloadable MSIX. Without them
+          # the package stays unsigned (Store submission form). The
+          # certificate subject must exactly match MSIX_PUBLISHER.
+          MSIX_CERTIFICATE_BASE64: ${{ secrets.MSIX_CERTIFICATE_BASE64 }}
+          MSIX_CERTIFICATE_PASSWORD: ${{ secrets.MSIX_CERTIFICATE_PASSWORD }}
+        run: |
+          $params = @{
+            ExePath = "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe"
+            OutFile = "dist\AdiPlay-Native.msix"
+          }
+          if ($env:MSIX_IDENTITY_NAME) { $params.IdentityName = $env:MSIX_IDENTITY_NAME }
+          if ($env:MSIX_PUBLISHER) { $params.Publisher = $env:MSIX_PUBLISHER }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $params.PublisherDisplayName = $env:MSIX_PUBLISHER_DISPLAY_NAME }
+          if ($env:MSIX_CERTIFICATE_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP "msix-signing.pfx"
+            [System.IO.File]::WriteAllBytes($pfx, [System.Convert]::FromBase64String($env:MSIX_CERTIFICATE_BASE64))
+            $params.CertificatePath = $pfx
+            $params.CertificatePassword = $env:MSIX_CERTIFICATE_PASSWORD
+            Write-Host "Signing certificate configured: building a signed, sideloadable MSIX."
+          }
+          else {
+            Write-Host "No signing certificate configured: building the unsigned (Store-ready) MSIX."
+          }
+          & .\packaging\build-msix.ps1 @params
+          if (-not (Test-Path "dist\AdiPlay-Native.msix")) {
+            throw "makeappx did not produce dist\AdiPlay-Native.msix."
+          }
+
+      - name: Verify MSI and MSIX package structure
+        shell: pwsh
+        run: |
+          python packaging/verify-packages.py dist/AdiPlay-Native.msi dist/AdiPlay-Native.msix
+          if ($LASTEXITCODE -ne 0) { throw "Package verification failed with exit code $LASTEXITCODE." }
+
       - name: Package release assets and checksums
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe" "dist\AdiPlay-Native.exe"
@@ -146,7 +252,7 @@ jobs:
           Compress-Archive -Path "dist\AdiPlay-Native.exe" `
             -DestinationPath "dist\$portable" -CompressionLevel Optimal -Force
 
-          foreach ($name in @("AdiPlay-Native.exe", "AdiPlay-Native-Setup.exe", $portable)) {
+          foreach ($name in @("AdiPlay-Native.exe", "AdiPlay-Native-Setup.exe", "AdiPlay-Native.msi", "AdiPlay-Native.msix", $portable)) {
             $path = Join-Path "dist" $name
             foreach ($algorithm in @("SHA256", "MD5")) {
               $hash = (Get-FileHash $path -Algorithm $algorithm).Hash.ToLowerInvariant()
@@ -161,7 +267,7 @@ jobs:
       - name: Prepare release notes (CHANGELOG.md or tag message)
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $version = $env:TAG -replace '^v', '' -replace '-native$', ''
           $notes = ""
@@ -203,6 +309,8 @@ jobs:
           ## Downloads
 
           - **AdiPlay-Native-Setup.exe** - installer (per-user, no admin rights needed).
+          - **AdiPlay-Native.msi** - MSI installer (per-user, same app; pick one installer).
+          - **AdiPlay-Native.msix** - MSIX package for Microsoft Store submission / sideloading after signing (see docs/PACKAGING.md).
           - **$portable** - portable build, just unzip and run.
           - **AdiPlay-Native.exe** - the standalone executable.
 
@@ -226,23 +334,27 @@ jobs:
       - name: Upload build artifacts (backup copy)
         uses: actions/upload-artifact@v4
         with:
-          name: AdiPlay-Native-${{ github.ref_name }}-windows
+          name: AdiPlay-Native-${{ steps.meta.outputs.tag }}-windows
           path: dist/*
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish the GitHub Release
+        # Manual runs are dry runs: artifacts only, nothing published.
+        if: steps.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: AdiPlay-Native ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
+          name: AdiPlay-Native ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ steps.meta.outputs.tag }}
           body_path: release-notes.md
           generate_release_notes: false
-          prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-pre') }}
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-alpha') || contains(steps.meta.outputs.tag, '-beta') || contains(steps.meta.outputs.tag, '-rc') || contains(steps.meta.outputs.tag, '-pre') }}
           fail_on_unmatched_files: true
           files: |
             dist/AdiPlay-Native.exe
             dist/AdiPlay-Native-Setup.exe
+            dist/AdiPlay-Native.msi
+            dist/AdiPlay-Native.msix
             dist/AdiPlay-Native-Portable-*.zip
             dist/*.sha256
             dist/*.md5

@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod core_a;
 mod fmp4;
 mod http;
+mod integrations;
+mod integrations_ui;
 mod migrate;
 mod player;
 mod progressive;
@@ -18,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use store::{SavedItem, Store, Track};
 
-const VERSION: &str = "v3.1.3-native";
+const VERSION: &str = "v3.2.0-native";
 const QUOTES: &[&str] = &[
     "“Sesungguhnya bersama kesulitan ada kemudahan.” — QS Asy-Syarh 94:6",
     "“Allah tidak membebani seseorang melainkan sesuai kesanggupannya.” — QS Al-Baqarah 2:286",
@@ -380,6 +383,25 @@ enum Msg {
     UpdateChecked(bool, Result<(update::ReleaseInfo, bool), String>),
     UpdateProgress(u64, u64),
     UpdateDownloaded(Result<(String, u64, String, String, String), String>),
+    // bagian A
+    LyricsTranslated(String, String, Result<Vec<String>, String>),
+    PodcastFeed(String, Result<core_a::PodcastFeed, String>),
+    LocalScanned(Vec<Track>, String),
+    // integrasi item 8,10-14
+    IntegStatus(String),
+    SyncPlain(Result<String, String>),
+    CastTargets(Result<Vec<integrations::CastTarget>, String>),
+    CastStarted(Result<CastStarted, String>),
+    AuddHeard(Result<Option<integrations::AuddResult>, String>),
+    LastfmToken(Result<String, String>),
+    LastfmSession(Result<(String, String), String>),
+}
+struct CastStarted {
+    label: String,
+    session: Option<integrations::ChromecastSession>,
+    dlna: Option<integrations::DlnaRenderer>,
+    server: integrations::CastStreamServer,
+    fingerprint_host: String,
 }
 
 struct Pal {
@@ -537,6 +559,55 @@ struct App {
     update_is_newer: bool,
     update_dialog_open: bool,
     update_downloaded: Option<String>,
+    // bagian A
+    lyrics_translated: Vec<String>,
+    lyrics_roman: Vec<String>,
+    lyrics_translate_loading: bool,
+    podcast_url_input: String,
+    podcast_loading: bool,
+    podcast_open: Option<usize>,
+    local_folder_input: String,
+    local_scanning: bool,
+    stats_period: usize, // 0=30 hari 1=1 tahun 2=semua
+    prefetch_warm: HashMap<String, std::time::Instant>,
+    prefetch_inflight: std::collections::HashSet<String>,
+    prefetch_last: std::time::Instant,
+    click_at: Option<(String, std::time::Instant)>,
+    // integrasi item 8,10-14
+    secrets: integrations::Secrets,
+    custom_theme: Option<integrations::Theme>,
+    themes: Vec<integrations::Theme>,
+    theme_errors: Vec<String>,
+    theme_status: String,
+    sync_password: String,
+    sync_addr_input: String,
+    sync_code_input: String,
+    sync_host: Option<integrations::SyncHost>,
+    sync_status: String,
+    relay_input: String,
+    discord_input: String,
+    discord_image_input: String,
+    discord_client: Option<integrations::DiscordClient>,
+    lastfm_key_input: String,
+    lastfm_secret_input: String,
+    lastfm_token: String,
+    lastfm_status: String,
+    audd_token_input: String,
+    audd_status: String,
+    audd_result: Option<integrations::AuddResult>,
+    audd_busy: bool,
+    cast_targets: Vec<integrations::CastTarget>,
+    cast_status: String,
+    cast_busy: bool,
+    cast_session: Option<integrations::ChromecastSession>,
+    cast_dlna: Option<integrations::DlnaRenderer>,
+    cast_server: Option<integrations::CastStreamServer>,
+    scrobble_id: String,
+    scrobble_started_at: u64,
+    scrobble_played: f64,
+    scrobble_done: bool,
+    integ_playing_state: Option<(String, bool)>,
+    shot_integrations: String,
 }
 
 
@@ -628,6 +699,48 @@ fn fetch_stream_bytes_progress(port: u16, id: &str, title: &str, artist: &str, l
 }
 
 
+/// Terjemahkan baris lirik via MyMemory (gratis, kuota anonim terbatas).
+/// Baris digabung per potongan <=450 karakter agar jumlah baris terjaga.
+fn translate_lines(lines: &[String], lang: &str) -> Result<Vec<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("AdiPlay/3.2")
+        .build().map_err(|e| e.to_string())?;
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let mut chunk: Vec<String> = Vec::new();
+        let mut len = 0usize;
+        while i < lines.len() && (chunk.is_empty() || len + lines[i].len() + 1 <= 450) {
+            len += lines[i].len() + 1;
+            chunk.push(lines[i].clone());
+            i += 1;
+        }
+        if chunk.iter().all(|l| l.trim().is_empty()) {
+            out.extend(chunk);
+            continue;
+        }
+        let q = chunk.join("\n");
+        let url = format!("https://api.mymemory.translated.net/get?q={}&langpair=autodetect|{}",
+            enc(&q), lang);
+        let v: Value = client.get(&url).send().map_err(|e| e.to_string())?
+            .json().map_err(|e| e.to_string())?;
+        let status = v.get("responseStatus").and_then(|x| x.as_i64()).unwrap_or(0);
+        let text = v.get("responseData").and_then(|d| d.get("translatedText"))
+            .and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if status != 200 || text.is_empty() || text.to_uppercase().contains("MYMEMORY WARNING") {
+            let detail = v.get("responseDetails").and_then(|x| x.as_str()).unwrap_or("");
+            return Err(if detail.is_empty() {
+                "Layanan terjemahan sedang tidak tersedia / kuota habis".into()
+            } else { format!("Terjemahan gagal: {}", detail) });
+        }
+        let mut got: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+        got.resize(chunk.len(), String::new());
+        out.extend(got.into_iter().take(chunk.len()));
+    }
+    Ok(out)
+}
+
 impl App {
     fn new(port: u16, go: Option<String>) -> App {
         let (tx, rx) = channel();
@@ -654,6 +767,26 @@ impl App {
         let data = store::data_dir();
         let sleep_input = if store.sleep_minutes > 0 { store.sleep_minutes.to_string() } else { String::new() };
         let sleep_min = store.sleep_minutes;
+        // integrasi: vault rahasia + tema JSON + input non-rahasia
+        let (secrets, vault_err) = match integrations::load_secrets(&data) {
+            Ok(v) => (v, String::new()),
+            Err(e) => (integrations::Secrets::default(), e),
+        };
+        let (themes, theme_errors) = integrations::list_themes(&data);
+        let custom_theme = if store.theme_name.is_empty() { None } else {
+            themes.iter().find(|t| t.name == store.theme_name).cloned()
+        };
+        let theme_status = if !store.theme_name.is_empty() && custom_theme.is_none() {
+            format!("Tema '{}' tidak ditemukan di folder themes, memakai tema bawaan", store.theme_name)
+        } else { String::new() };
+        let relay_input = store.relay_url.clone();
+        let discord_input = store.discord_client_id.clone();
+        let discord_image_input = store.discord_large_image.clone();
+        let lastfm_status = if !vault_err.is_empty() {
+            format!("Vault rahasia gagal dibuka: {}", vault_err)
+        } else if secrets.lastfm_ready() {
+            format!("Terhubung sebagai {} (sesi tersimpan di vault)", secrets.lastfm_user)
+        } else { String::new() };
         let mut app = App {
             port, store, player: progressive::ProgPlayer::new(), tx, rx,
             page: Page::Home, back_stack: vec![], fwd_stack: vec![],
@@ -701,7 +834,31 @@ impl App {
             update_downloading: false, update_progress: None,
             update_release: None, update_is_newer: false,
             update_dialog_open: false, update_downloaded: None,
+            lyrics_translated: vec![], lyrics_roman: vec![],
+            lyrics_translate_loading: false,
+            podcast_url_input: String::new(), podcast_loading: false,
+            podcast_open: None, local_folder_input: String::new(),
+            local_scanning: false, stats_period: 2,
+            prefetch_warm: HashMap::new(), prefetch_inflight: Default::default(),
+            prefetch_last: std::time::Instant::now(), click_at: None,
+            secrets, custom_theme, themes, theme_errors, theme_status,
+            sync_password: String::new(), sync_addr_input: String::new(),
+            sync_code_input: String::new(), sync_host: None,
+            sync_status: String::new(), relay_input,
+            discord_input, discord_image_input, discord_client: None,
+            lastfm_key_input: String::new(), lastfm_secret_input: String::new(),
+            lastfm_token: String::new(), lastfm_status,
+            audd_token_input: String::new(), audd_status: String::new(),
+            audd_result: None, audd_busy: false,
+            cast_targets: vec![], cast_status: String::new(), cast_busy: false,
+            cast_session: None, cast_dlna: None, cast_server: None,
+            scrobble_id: String::new(), scrobble_started_at: 0,
+            scrobble_played: 0.0, scrobble_done: false,
+            integ_playing_state: None, shot_integrations: String::new(),
         };
+        if app.store.discord_enabled && !app.store.discord_client_id.is_empty() {
+            app.start_discord();
+        }
         app.apply_player_settings();
         // 2. pulihkan antrean terakhir (cue, tidak langsung bunyi)
         if let Some(st) = app.store.restore_queue_state() {
@@ -716,7 +873,6 @@ impl App {
                 let id = cur.id.clone();
                 app.api(format!("/api/next?videoId={}", enc(&cur.id)), move |v| Msg::Next(id, v));
             }
-            app.apply_player_settings();
         }
         if !app.migrate_status.is_empty() {
             let m = app.migrate_status.clone();
@@ -733,8 +889,16 @@ impl App {
                 "lyrics" => { app.np_tab = NpTab::Lirik; app.store.karaoke = true; }
                 "charts" => { app.page = Page::Charts; app.load_charts(); }
                 "settings" => { app.page = Page::Settings; }
+                "integrations" => { app.page = Page::Settings; app.shot_integrations = "all".into(); }
+                x if x.starts_with("integrations-") => {
+                    app.page = Page::Settings;
+                    app.shot_integrations = x.trim_start_matches("integrations-").to_string();
+                }
                 "profile" => { app.page = Page::Profile; }
                 "stats" => { app.page = Page::Stats; }
+                "podcast" => { app.page = Page::Library; app.lib_tab = 5; }
+                "local" => { app.page = Page::Library; app.lib_tab = 6; }
+                "eq" => { app.page = Page::Settings; }
                 "queue" => { app.page = Page::Queue; }
                 "mix" => { app.page = Page::Mix; }
                 "browse" => { app.page = Page::Browse; app.browse_loading = true; }
@@ -744,6 +908,7 @@ impl App {
                 _ => {}
             }
         }
+        if app.shot.is_some() { app.seed_shot_demo(); }
         app.fetch_home();
         app.fetch_moods();
         // cek pembaruan saat buka: thread latar, tidak memblokir UI;
@@ -756,6 +921,88 @@ impl App {
         app
     }
 
+    /// Data contoh HANYA mode screenshot (ADIPLAY_NATIVE_SHOT) agar halaman
+    /// baru bisa difoto tanpa akun/jaringan. Tidak dipakai di mode normal.
+    fn seed_shot_demo(&mut self) {
+        let pg = self.shot.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+        let demo = Track { id: "demo-shot".into(), title: "사랑해 (Saranghae)".into(),
+            artist: "Contoh Artis".into(), thumb: "logo://mark".into(),
+            dur: 214.0, file: String::new() };
+        self.current = Some(demo.clone());
+        self.queue = vec![demo];
+        self.q_user = vec![false];
+        self.demo_played = true;
+        match pg.as_str() {
+            "lyrics" => {
+                self.lyrics_loading = false;
+                self.store.lyric_romanize = true;
+                self.store.lyric_translate = "id".into();
+                self.lyrics = vec![
+                    (0.0, "사랑해 너를 사랑해".into()),
+                    (4.0, "こんにちは 世界".into()),
+                    (8.0, "Привет, мой друг".into()),
+                    (12.0, "αγάπη μου".into()),
+                ];
+                self.lyrics_source = "contoh screenshot".into();
+                self.lyrics_translated = vec![
+                    "Aku mencintaimu, aku mencintaimu".into(),
+                    "Halo, dunia".into(), "Halo, temanku".into(), "Cintaku".into(),
+                ];
+                self.refresh_lyric_roman();
+            }
+            "podcast" => {
+                self.store.podcasts = vec![store::PodcastSub {
+                    url: "https://contoh.id/feed.xml".into(),
+                    title: "Podcast Kopi Pagi".into(), image: String::new(),
+                    description: "Ngobrol santai soal hidup, kerja, dan kopi.".into(),
+                    episodes: (1..=4).map(|i| store::PodcastEpisodeStore {
+                        title: format!("Episode {}: Cerita minggu ini", i),
+                        audio_url: format!("https://contoh.id/ep{}.mp3", i),
+                        published: String::new(), duration_secs: 1800.0 + i as f64 * 137.0,
+                        description: String::new(), guid: format!("g{}", i),
+                    }).collect(),
+                }];
+                self.podcast_open = Some(0);
+            }
+            "local" => {
+                let dir = store::data_dir().join("demo-music");
+                let _ = std::fs::create_dir_all(&dir);
+                let names = [("Diana Sastra", "Kembang Kenangan"),
+                    ("Chrisye", "Kala Cinta Menggoda"), ("Didi Kempot", "Sewu Kutho"),
+                    ("Iwan Fals", "Bento")];
+                self.store.local_folders = vec![dir.to_string_lossy().to_string()];
+                self.store.local_tracks = names.iter().map(|(a, t)| {
+                    let path = dir.join(format!("{} - {}.mp3", a, t));
+                    let _ = std::fs::write(&path, b"demo");
+                    Track { id: format!("localfile:{}", core_a::fnv1a_hex(&path.to_string_lossy())),
+                        title: t.to_string(), artist: a.to_string(), thumb: String::new(),
+                        dur: 0.0, file: path.to_string_lossy().to_string() }
+                }).collect();
+            }
+            "stats" => {
+                let now = store::now_secs();
+                let songs = [("a1", "Kembang Kenangan", "Diana Sastra"),
+                    ("a2", "Sewu Kutho", "Didi Kempot"), ("a3", "Bento", "Iwan Fals"),
+                    ("a4", "Kala Cinta Menggoda", "Chrisye")];
+                self.store.listen_events = (0..42).map(|i| {
+                    let (id, title, artist) = songs[i % songs.len()];
+                    store::ListenEventStore {
+                        ts: now - (i as u64 % 14) * 86400 - (i as u64 * 977) % 43200,
+                        id: id.into(), title: title.into(), artist: artist.into(),
+                        secs: 210.0 + (i % 5) as f64 * 37.0,
+                    }
+                }).collect();
+            }
+            "eq" => {
+                self.store.eq_preset = "Bass".into();
+                self.store.eq_gains = core_a::eq_preset("Bass").unwrap().gains;
+                self.store.normalize = true;
+                self.store.click_latency_ms = vec![820, 640, 510, 430, 390];
+                self.apply_player_settings();
+            }
+            _ => {}
+        }
+    }
     /// Cek rilis terbaru GitHub di thread latar. `manual` = dari tombol
     /// Pengaturan (hasil selalu di-toast); cek saat buka hanya membuka
     /// dialog + toast bila ada versi baru, error cukup di status.
@@ -1013,7 +1260,11 @@ impl App {
     fn req_for(&self, t: &Track) -> progressive::ProgRequest {
         let low = self.effective_low();
         let hint = self.dur_hint_for(t);
-        let mut req = if !t.file.is_empty() && std::path::Path::new(&t.file).exists() {
+        let mut req = if t.file.starts_with("http://") || t.file.starts_with("https://") {
+            // episode podcast: stream langsung dari enclosure RSS
+            let mut r = progressive::ProgRequest::url(t.file.clone(), t.id.clone(), hint);
+            r.title = t.title.clone(); r.artist = t.artist.clone(); r
+        } else if !t.file.is_empty() && std::path::Path::new(&t.file).exists() {
             progressive::ProgRequest::file(t.file.clone(), t.id.clone(), hint)
         } else {
             progressive::ProgRequest::stream(self.port, &t.id, &t.title, &t.artist, low, hint)
@@ -1027,6 +1278,7 @@ impl App {
         self.player.set_volume(if self.store.muted { 0.0 } else { self.store.volume });
         self.player.set_speed(self.store.speed);
         self.player.set_crossfade_secs(self.store.crossfade_secs as f32);
+        self.player.set_eq(self.store.eq_gains, self.store.normalize);
     }
     fn persist_queue(&mut self) {
         let pos = if self.player_started { self.player.snapshot().pos } else { self.restore_pos };
@@ -1063,7 +1315,10 @@ impl App {
     }
     fn hover_prefetch(&mut self, t: &Track) {
         if self.hover_prefetch_id == t.id || t.id.is_empty() { return; }
+        if !t.file.is_empty() || t.id.starts_with("localfile:") || t.id.starts_with("pod:") { return; }
+        if self.prefetch_warm.contains_key(&t.id) { return; }
         self.hover_prefetch_id = t.id.clone();
+        self.prefetch_inflight.insert(t.id.clone());
         let id = t.id.clone();
         self.api_quiet(format!("/api/prefetch/{}?q={}&t={}&a={}", enc(&t.id),
             if self.effective_low() { "low" } else { "hi" }, enc(&t.title), enc(&t.artist)),
@@ -1079,6 +1334,122 @@ impl App {
                 Msg::Dur(id2, d)
             });
         }
+    }
+    /// Prefetch luas: antrean berikutnya, radio, terkait, hasil cari,
+    /// beranda, favorit, riwayat — direncanakan core_a::plan_prefetch,
+    /// maks 2 per siklus / 3 bersamaan, hemat data hanya antrean+hover.
+    fn maybe_prefetch_wide(&mut self) {
+        if !self.store.prefetch_wide || self.shot.is_some() { return; }
+        if self.prefetch_last.elapsed().as_secs_f64() < 2.5 { return; }
+        if self.prefetch_inflight.len() >= 3 { return; }
+        self.prefetch_last = std::time::Instant::now();
+        // buang tanda hangat >25 menit (cache stream 30 menit)
+        self.prefetch_warm.retain(|_, at| at.elapsed().as_secs() < 25 * 60);
+        let mut cand: Vec<core_a::PrefetchCandidate> = Vec::new();
+        let mut push = |t: &Track, prio: i32, reason: &'static str,
+                        cand: &mut Vec<core_a::PrefetchCandidate>| {
+            if t.file.is_empty() {
+                cand.push(core_a::PrefetchCandidate { id: t.id.clone(), priority: prio, reason });
+            }
+        };
+        for (i, t) in self.queue.iter().skip(self.qidx + 1).take(5).enumerate() {
+            push(t, 96 - i as i32 * 2, "antrean", &mut cand);
+        }
+        for (i, t) in self.radio.iter().take(5).enumerate() { push(t, 72 - i as i32, "radio", &mut cand); }
+        for (i, t) in self.related.iter().take(5).enumerate() { push(t, 68 - i as i32, "terkait", &mut cand); }
+        for (_, items) in self.search_res.iter().take(2) {
+            for (i, t) in items.iter().take(6).enumerate() { push(t, 62 - i as i32, "cari", &mut cand); }
+        }
+        for (i, t) in self.home_songs().iter().take(8).enumerate() { push(t, 52 - i as i32, "beranda", &mut cand); }
+        for (i, t) in self.store.favorites.iter().take(6).enumerate() { push(t, 46 - i as i32, "favorit", &mut cand); }
+        for (i, h) in self.store.history.iter().take(6).enumerate() { push(&h.track, 42 - i as i32, "riwayat", &mut cand); }
+        let warm: std::collections::HashSet<String> = self.prefetch_warm.keys().cloned()
+            .chain(self.prefetch_inflight.iter().cloned()).collect();
+        let cur = self.current.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+        let plan = core_a::plan_prefetch(cand, &cur, &warm, self.effective_low(), 2);
+        // peta id -> track untuk judul/artis prefetch
+        let pools: Vec<Track> = self.queue.iter().cloned()
+            .chain(self.radio.iter().cloned()).chain(self.related.iter().cloned())
+            .chain(self.home_songs()).chain(self.store.favorites.iter().cloned())
+            .chain(self.search_res.iter().flat_map(|(_, v)| v.iter().cloned()))
+            .collect();
+        for c in plan {
+            if let Some(t) = pools.iter().find(|t| t.id == c.id).cloned() {
+                self.prefetch_inflight.insert(t.id.clone());
+                let id = t.id.clone();
+                self.api_quiet(format!("/api/prefetch/{}?q={}&t={}&a={}", enc(&t.id),
+                    if self.effective_low() { "low" } else { "hi" },
+                    enc(&t.title), enc(&t.artist)),
+                    move |_| Msg::Prefetch(id));
+            }
+        }
+    }
+    /// Terjemahan lirik (MyMemory, hanya bila pengguna menyalakan;
+    /// teks lirik dikirim ke layanan itu). Hasil di-cache di store.
+    fn fetch_lyric_translation(&mut self) {
+        let lang = self.store.lyric_translate.clone();
+        if lang.is_empty() { self.lyrics_translated.clear(); return; }
+        let Some(cur) = self.current.clone() else { return };
+        let key = format!("{}|{}", cur.id, lang);
+        if let Some(cached) = self.store.lyric_translations.get(&key).cloned() {
+            self.lyrics_translated = cached;
+            return;
+        }
+        let lines: Vec<String> = if !self.lyrics.is_empty() {
+            self.lyrics.iter().map(|(_, l)| l.clone()).collect()
+        } else { self.lyrics_plain.clone() };
+        if lines.iter().all(|l| l.trim().is_empty()) { return; }
+        self.lyrics_translate_loading = true;
+        let tx = self.tx.clone();
+        let id = cur.id.clone();
+        std::thread::spawn(move || {
+            let res = translate_lines(&lines, &lang);
+            let _ = tx.send(Msg::LyricsTranslated(id, lang, res));
+        });
+    }
+    fn refresh_lyric_roman(&mut self) {
+        let lines: Vec<String> = if !self.lyrics.is_empty() {
+            self.lyrics.iter().map(|(_, l)| l.clone()).collect()
+        } else { self.lyrics_plain.clone() };
+        self.lyrics_roman = lines.iter().map(|l| core_a::romanize(l).0).collect();
+    }
+    fn fetch_podcast(&mut self, url: String) {
+        let url = url.trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.toast("Tempel URL RSS podcast (https://…)");
+            return;
+        }
+        self.podcast_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<core_a::PodcastFeed, String> {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(20))
+                    .user_agent("AdiPlay/3.2 (+podcast RSS)")
+                    .build().map_err(|e| e.to_string())?;
+                let body = client.get(&url).send().map_err(|e| e.to_string())?
+                    .error_for_status().map_err(|e| e.to_string())?
+                    .text().map_err(|e| e.to_string())?;
+                core_a::parse_podcast_rss(&body)
+            })();
+            let _ = tx.send(Msg::PodcastFeed(url, res));
+        });
+    }
+    fn scan_local_folder(&mut self, folder: String) {
+        let folder = folder.trim().trim_matches('"').to_string();
+        if folder.is_empty() { self.toast("Isi path folder musik dulu"); return; }
+        self.local_scanning = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let found = core_a::scan_local_music(std::path::Path::new(&folder));
+            let tracks: Vec<Track> = found.iter().map(|t| Track {
+                id: t.id(), title: t.title.clone(),
+                artist: if t.album.is_empty() { t.artist.clone() }
+                    else { format!("{} • {}", t.artist, t.album) },
+                thumb: String::new(), dur: 0.0, file: t.path.clone(),
+            }).collect();
+            let _ = tx.send(Msg::LocalScanned(tracks, folder));
+        });
     }
     /// Indeks lagu berikutnya menurut aturan antrean user/shuffle/repeat.
     fn next_index(&mut self) -> Option<usize> {
@@ -1154,6 +1525,12 @@ impl App {
         self.play_at(q, idx);
     }
     fn start_track(&mut self, t: Track, start_pos: f64) {
+        self.click_at = Some((t.id.clone(), std::time::Instant::now()));
+        // episode podcast: lanjut dari posisi terakhir
+        let start_pos = if start_pos <= 0.0 && t.id.starts_with("pod:") {
+            let saved = self.store.podcast_positions.get(&t.id).copied().unwrap_or(0.0);
+            if saved > 10.0 && (t.dur <= 0.0 || saved < t.dur - 15.0) { saved } else { 0.0 }
+        } else { start_pos };
         // segmen SponsorBlock lagu lama tidak boleh mengenai lagu baru
         self.player.clear_segments();
         self.manual_play_id = t.id.clone();
@@ -1185,13 +1562,21 @@ impl App {
                 self.pending_segments = None;
             }
         }
-        self.fetch_sponsor(&t.id);
-        let id = t.id.clone();
-        self.api(format!("/api/next?videoId={}", enc(&t.id)), move |v| Msg::Next(id, v));
-        self.fetch_lyrics(&t, false);
+        self.lyrics_translated.clear();
+        self.lyrics_roman.clear();
+        if t.id.starts_with("localfile:") || t.id.starts_with("pod:") {
+            self.radio.clear();
+            self.related.clear();
+        } else {
+            self.fetch_sponsor(&t.id);
+            let id = t.id.clone();
+            self.api(format!("/api/next?videoId={}", enc(&t.id)), move |v| Msg::Next(id, v));
+            self.fetch_lyrics(&t, false);
+        }
         if self.store.notifications && self.shot.is_none() {
             notify_windows(&format!("AdiPlay — {}", t.title), &t.artist);
         }
+        self.integ_on_track_started(&t);
         self.persist_queue();
         self.refresh_preload();
     }
@@ -1990,6 +2375,10 @@ impl App {
                                 self.lyrics_plain = p.lines().map(|l| l.to_string()).collect();
                             }
                         }
+                        self.refresh_lyric_roman();
+                        if !self.store.lyric_translate.is_empty() {
+                            self.fetch_lyric_translation();
+                        }
                     }
                 }
                 Msg::Sponsor(id, segs) => {
@@ -2001,7 +2390,88 @@ impl App {
                         self.pending_segments = Some((id, segs));
                     }
                 }
-                Msg::Prefetch(_) => {}
+                Msg::Prefetch(id) => {
+                    self.prefetch_inflight.remove(&id);
+                    if !id.is_empty() {
+                        self.prefetch_warm.insert(id, std::time::Instant::now());
+                    }
+                }
+                Msg::LyricsTranslated(id, lang, res) => {
+                    self.lyrics_translate_loading = false;
+                    if self.current.as_ref().map(|c| &c.id) == Some(&id)
+                        && self.store.lyric_translate == lang {
+                        match res {
+                            Ok(lines) => {
+                                self.store.lyric_translations
+                                    .insert(format!("{}|{}", id, lang), lines.clone());
+                                // cache jangan membengkak
+                                while self.store.lyric_translations.len() > 60 {
+                                    if let Some(k) = self.store.lyric_translations.keys().next().cloned() {
+                                        self.store.lyric_translations.remove(&k);
+                                    } else { break; }
+                                }
+                                self.store.save();
+                                self.lyrics_translated = lines;
+                            }
+                            Err(e) => self.toast(e),
+                        }
+                    }
+                }
+                Msg::PodcastFeed(url, res) => {
+                    self.podcast_loading = false;
+                    match res {
+                        Ok(feed) => {
+                            let sub = store::PodcastSub {
+                                url: url.clone(), title: feed.title.clone(),
+                                image: feed.image.clone(),
+                                description: feed.description.clone(),
+                                episodes: feed.episodes.iter().map(|e| store::PodcastEpisodeStore {
+                                    title: e.title.clone(), audio_url: e.audio_url.clone(),
+                                    published: e.published.clone(),
+                                    duration_secs: e.duration_secs,
+                                    description: e.description.clone(),
+                                    guid: e.guid.clone(),
+                                }).collect(),
+                            };
+                            if let Some(old) = self.store.podcasts.iter_mut().find(|x| x.url == url) {
+                                *old = sub;
+                                self.toast(format!("Podcast diperbarui: {} ({} episode)",
+                                    feed.title, feed.episodes.len()));
+                            } else {
+                                self.store.podcasts.insert(0, sub);
+                                self.toast(format!("Berlangganan {} ({} episode)",
+                                    feed.title, feed.episodes.len()));
+                            }
+                            self.podcast_open = Some(0);
+                            self.podcast_url_input.clear();
+                            self.store.save();
+                        }
+                        Err(e) => self.toast(format!("Podcast gagal: {}", e)),
+                    }
+                }
+                Msg::LocalScanned(tracks, folder) => {
+                    self.local_scanning = false;
+                    let n = tracks.len();
+                    for t in tracks {
+                        if let Some(old) = self.store.local_tracks.iter_mut().find(|x| x.id == t.id) {
+                            *old = t;
+                        } else {
+                            self.store.local_tracks.push(t);
+                        }
+                    }
+                    if !folder.is_empty() && !self.store.local_folders.contains(&folder) {
+                        self.store.local_folders.push(folder.clone());
+                    }
+                    self.store.local_tracks.sort_by(|a, b|
+                        a.artist.to_lowercase().cmp(&b.artist.to_lowercase())
+                            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+                    self.store.save();
+                    self.toast(if n > 0 {
+                        format!("{} lagu lokal ditemukan di {}", n, folder)
+                    } else {
+                        format!("Tidak ada file audio di {}", folder)
+                    });
+                }
                 Msg::Thumb(url, bytes) => {
                     self.thumb_pending.remove(&url);
                     if !bytes.is_empty() && self.thumb_bytes.len() < 60 {
@@ -2113,6 +2583,11 @@ impl App {
                         }
                         Err(e) => { self.settings_status = e; }
                     }
+                }
+                Msg::IntegStatus(_) | Msg::SyncPlain(_) | Msg::CastTargets(_)
+                | Msg::CastStarted(_) | Msg::AuddHeard(_) | Msg::LastfmToken(_)
+                | Msg::LastfmSession(_) => {
+                    let _ = self.integ_handle_msg(m);
                 }
                 Msg::UpdateChecked(manual, res) => {
                     self.update_checking = false;
@@ -2598,6 +3073,10 @@ impl App {
             resp.is_pointer_button_down_on());
         let r = Rect::from_center_size(
             Pos2::new(rect.center().x, rect.center().y - lift), rect.size() * scale);
+        if hov > 0.02 {
+            rrect(&p, r.translate(Vec2::new(0.0, 6.0 * hov)), 8.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * hov) as u8));
+        }
         rrect(&p, r, 8.0, mix(pal.card, pal.card2, hov));
         let cov = Rect::from_min_size(Pos2::new(r.left() + 12.0, r.top() + 12.0),
             Vec2::splat(r.width() - 24.0));
@@ -2636,6 +3115,10 @@ impl App {
         let r = Rect::from_center_size(
             Pos2::new(rect.center().x, rect.center().y - lift), rect.size() * scale);
         let active = self.current.as_ref().map(|c| &c.id) == Some(&t.id);
+        if hov > 0.02 {
+            rrect(&p, r.translate(Vec2::new(0.0, 6.0 * hov)), 8.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * hov) as u8));
+        }
         rrect(&p, r, 8.0, mix(pal.card, pal.card2, hov));
         let cov = Rect::from_min_size(Pos2::new(r.left() + 12.0, r.top() + 12.0),
             Vec2::splat(r.width() - 24.0));
@@ -2747,8 +3230,8 @@ impl App {
         // kotak nav
         let nav_h = 218.0;
         let nav = Rect::from_min_size(rect.min, Vec2::new(w, nav_h));
-        rrect(&p, nav, 20.0, pal.panel);
-        rrect_stroke(&p, nav, 20.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect(&p, nav, 12.0, pal.panel);
+        rrect_stroke(&p, nav, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
         // logo
         let logo_rect = Rect::from_min_size(Pos2::new(x + 24.0, rect.top() + 20.0), Vec2::splat(40.0));
         self.ensure_thumb("logo://mark");
@@ -2770,8 +3253,8 @@ impl App {
         let q_top = rect.top() + nav_h + 8.0;
         let q_h = ((rect.height() - nav_h - 16.0) * 0.46).max(150.0);
         let qbox = Rect::from_min_size(Pos2::new(x, q_top), Vec2::new(w, q_h));
-        rrect(&p, qbox, 20.0, pal.panel);
-        rrect_stroke(&p, qbox, 20.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect(&p, qbox, 12.0, pal.panel);
+        rrect_stroke(&p, qbox, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
         icon(&p, Ic::Queue, Pos2::new(x + 32.0, q_top + 26.0), 24.0, pal.muted);
         draw_text(&p, Pos2::new(x + 58.0, q_top + 16.0), "Antrean", fid(15.5, 700), pal.muted);
         if self.hit(ui, Rect::from_min_size(Pos2::new(x + 8.0, q_top + 6.0), Vec2::new(150.0, 36.0)),
@@ -2829,8 +3312,8 @@ impl App {
         // kotak koleksi
         let l_top = qbox.bottom() + 8.0;
         let lbox = Rect::from_min_max(Pos2::new(x, l_top), rect.max);
-        rrect(&p, lbox, 20.0, pal.panel);
-        rrect_stroke(&p, lbox, 20.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect(&p, lbox, 12.0, pal.panel);
+        rrect_stroke(&p, lbox, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
         icon(&p, Ic::Library, Pos2::new(x + 32.0, l_top + 26.0), 24.0, pal.muted);
         draw_text(&p, Pos2::new(x + 58.0, l_top + 16.0), "Koleksi Kamu", fid(15.5, 700), pal.muted);
         if self.hit(ui, Rect::from_min_size(Pos2::new(x + 8.0, l_top + 6.0), Vec2::new(170.0, 36.0)),
@@ -2990,6 +3473,7 @@ impl App {
                     label, fid(13.5, 600), pal.text);
                 if rresp.clicked() {
                     self.store.accent = key.to_string();
+                    self.clear_custom_theme();
                     self.store.save();
                     self.accent_menu = false;
                 }
@@ -2998,6 +3482,7 @@ impl App {
         if self.icon_btn(ui, theme_c, 16.0, if self.store.light { Ic::Moon } else { Ic::Sun },
             pal.text, Some(Color32::from_rgba_unmultiplied(0,0,0,140)), "tb-theme".into()) {
             self.store.light = !self.store.light;
+            self.clear_custom_theme();
             self.store.save();
             self.toast(if self.store.light { "Tema terang" } else { "Tema gelap" });
         }
@@ -3190,9 +3675,9 @@ impl App {
         let hero_h = 26.0 + 17.0 + 4.0 + 40.0 + 8.0 + qlines0.len() as f32 * 23.0 + 22.0;
         let (hero, _) = ui.allocate_exact_size(Vec2::new(w, hero_h), Sense::hover());
         let base = self.cover_base();
-        grad_v(&p, hero, 18.0, mix(darken(base, 0.05), pal.panel, 0.22), pal.panel);
-        self.cover_blur_bg(ui, hero, 18.0, 110);
-        grad_v(&p, hero, 18.0, Color32::from_rgba_unmultiplied(18,18,18,34),
+        grad_v(&p, hero, 12.0, mix(darken(base, 0.05), pal.panel, 0.22), pal.panel);
+        self.cover_blur_bg(ui, hero, 12.0, 110);
+        grad_v(&p, hero, 12.0, Color32::from_rgba_unmultiplied(18,18,18,34),
             Color32::from_rgba_unmultiplied(18,18,18,150));
         let now = chrono::Local::now();
         let days = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
@@ -3975,13 +4460,18 @@ impl App {
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
         draw_text(&p, Pos2::new(hr.left(), hr.top()), "Koleksi Kamu", fid(28.0, 900), pal.text);
         ui.add_space(10.0);
-        let (tabs, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
-        let labels = ["Favorit", "Playlist", "Unduhan", "Tersimpan", "Riwayat"];
+        let labels = ["Favorit", "Playlist", "Unduhan", "Tersimpan", "Riwayat", "Podcast", "Lokal"];
+        let tab_rows = {
+            let total: f32 = labels.iter().map(|l| text_w(&p, l, fid(14.0, 700)) + 36.0).sum();
+            if total > w { 2.0 } else { 1.0 }
+        };
+        let (tabs, _) = ui.allocate_exact_size(Vec2::new(w, 36.0 * tab_rows), Sense::hover());
         let mut cx = tabs.left();
+        let mut cy = tabs.top();
         for (i, l) in labels.iter().enumerate() {
             let cw = text_w(&p, l, fid(14.0, 700)) + 28.0;
-            if cx + cw > tabs.right() { break; }
-            let r = Rect::from_min_size(Pos2::new(cx, tabs.top()), Vec2::new(cw, 34.0));
+            if cx + cw > tabs.right() { cx = tabs.left(); cy += 38.0; }
+            let r = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cw, 34.0));
             let active = self.lib_tab == i;
             if self.pill(ui, r, l, if active { Color32::WHITE } else { pal.card2 },
                 if active { Color32::BLACK } else { pal.text }, fid(14.0, 700),
@@ -4294,6 +4784,8 @@ impl App {
                     }
                 }
             }
+            5 => { self.page_library_podcast(ui, pal); }
+            6 => { self.page_library_local(ui, pal); }
             _ => {
                 let mut hist: Vec<(Track, u32)> = self.store.history.iter()
                     .filter(|h| self.lib_match(&h.track.title, &h.track.artist))
@@ -4332,6 +4824,164 @@ impl App {
         ui.add_space(24.0);
     }
 
+    fn podcast_episode_tracks(&self, sub: &store::PodcastSub) -> Vec<Track> {
+        sub.episodes.iter().map(|e| Track {
+            id: format!("pod:{}", core_a::fnv1a_hex(&e.audio_url)),
+            title: e.title.clone(), artist: sub.title.clone(),
+            thumb: sub.image.clone(), dur: e.duration_secs, file: e.audio_url.clone(),
+        }).collect()
+    }
+    fn page_library_podcast(&mut self, ui: &mut egui::Ui, pal: &Pal) {
+        let w = ui.available_width();
+        let p = ui.painter().clone();
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
+        draw_text(&p, Pos2::new(hr.left(), hr.top()), "Podcast", fid(20.0, 800), pal.text);
+        draw_text(&p, Pos2::new(hr.left(), hr.top() + 28.0),
+            "Langganan lewat RSS — tanpa akun, posisi episode tersimpan otomatis",
+            fid(13.0, 400), pal.muted);
+        let mut input = self.podcast_url_input.clone();
+        let btn = if self.podcast_loading { "Memuat feed…" } else { "Berlangganan" };
+        if self.input_row(ui, &mut input, "Tempel URL RSS podcast, contoh https://feeds.example.com/podcast.xml",
+            btn, pal, "pod-subscribe") && !self.podcast_loading {
+            self.fetch_podcast(input.clone());
+        }
+        self.podcast_url_input = input;
+        ui.add_space(14.0);
+        if self.store.podcasts.is_empty() {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
+            draw_text(&p, Pos2::new(r.left(), r.top()),
+                "Belum ada langganan podcast.", fid(14.5, 600), pal.text);
+            draw_text(&p, Pos2::new(r.left(), r.top() + 24.0),
+                "Tempel URL RSS di atas, episode langsung bisa diputar & dilanjutkan.",
+                fid(13.5, 400), pal.muted);
+            return;
+        }
+        let subs = self.store.podcasts.clone();
+        for (si, sub) in subs.iter().enumerate() {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::hover());
+            let resp = self.hit(ui, r, format!("pod-row-{}", si))
+                .on_hover_text(format!("Buka episode {}", sub.title));
+            if resp.hovered() { rrect(&p, r, 8.0, pal.card); }
+            let cov = Rect::from_min_size(Pos2::new(r.left() + 8.0, r.top() + 8.0), Vec2::splat(48.0));
+            let cover_track = Track { id: format!("podsub:{}", si), title: sub.title.clone(),
+                artist: String::new(), thumb: sub.image.clone(), dur: 0.0, file: String::new() };
+            self.cover(ui, cov, &cover_track, pal);
+            draw_text(&p, Pos2::new(r.left() + 68.0, r.top() + 9.0),
+                &trunc(&p, &sub.title, fid(15.5, 700), w - 300.0), fid(15.5, 700), pal.text);
+            draw_text(&p, Pos2::new(r.left() + 68.0, r.top() + 33.0),
+                &format!("{} episode", sub.episodes.len()), fid(13.0, 400), pal.muted);
+            let mut action: Option<&str> = None;
+            let refresh_r = Rect::from_min_size(Pos2::new(r.right() - 196.0, r.top() + 12.0), Vec2::new(92.0, 40.0));
+            if self.pill(ui, refresh_r, "Perbarui", pal.card2, pal.text, fid(13.0, 700),
+                format!("pod-refresh-{}", si)) { action = Some("refresh"); }
+            let del_r = Rect::from_min_size(Pos2::new(r.right() - 96.0, r.top() + 12.0), Vec2::new(88.0, 40.0));
+            if self.pill(ui, del_r, "Berhenti", pal.card2, pal.text, fid(13.0, 700),
+                format!("pod-unsub-{}", si)) { action = Some("unsub"); }
+            match action {
+                Some("refresh") => { let u = sub.url.clone(); self.fetch_podcast(u); }
+                Some("unsub") => {
+                    self.store.podcasts.retain(|x| x.url != sub.url);
+                    self.podcast_open = None;
+                    self.store.save();
+                    self.toast(format!("Berhenti berlangganan {}", sub.title));
+                }
+                _ => if resp.clicked() {
+                    self.podcast_open = if self.podcast_open == Some(si) { None } else { Some(si) };
+                },
+            }
+            if self.podcast_open == Some(si) {
+                if !sub.description.is_empty() {
+                    let lines = wrap2(&p, &sub.description, fid(13.0, 400), w - 16.0);
+                    let shown = lines.len().min(3);
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(w, shown as f32 * 19.0 + 6.0), Sense::hover());
+                    for (i, l) in lines.iter().take(shown).enumerate() {
+                        draw_text(&p, Pos2::new(dr.left() + 8.0, dr.top() + i as f32 * 19.0),
+                            l, fid(13.0, 400), pal.muted);
+                    }
+                }
+                let tracks = self.podcast_episode_tracks(sub);
+                for (ei, t) in tracks.iter().enumerate() {
+                    let saved = self.store.podcast_positions.get(&t.id).copied().unwrap_or(0.0);
+                    let right = if saved > 10.0 {
+                        format!("lanjut {}", fmt_t(saved))
+                    } else { fmt_t(t.dur) };
+                    self.track_row(ui, t, &tracks, Some(ei + 1), &right, pal, "podcast");
+                }
+            }
+        }
+    }
+    fn page_library_local(&mut self, ui: &mut egui::Ui, pal: &Pal) {
+        let w = ui.available_width();
+        let p = ui.painter().clone();
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
+        draw_text(&p, Pos2::new(hr.left(), hr.top()), "Musik lokal", fid(20.0, 800), pal.text);
+        draw_text(&p, Pos2::new(hr.left(), hr.top() + 28.0),
+            "MP3, M4A, AAC, FLAC, WAV, OGG — atau seret file/folder ke jendela ini",
+            fid(13.0, 400), pal.muted);
+        let mut input = self.local_folder_input.clone();
+        let btn = if self.local_scanning { "Memindai…" } else { "Pindai folder" };
+        if self.input_row(ui, &mut input, "Path folder musik, contoh C:\\Users\\Adi\\Music",
+            btn, pal, "local-scan") && !self.local_scanning {
+            self.scan_local_folder(input.clone());
+        }
+        self.local_folder_input = input;
+        ui.add_space(10.0);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+        let mut bx = row.left();
+        let music_dirs = core_a::default_music_dirs();
+        if !music_dirs.is_empty() {
+            let bw = 196.0;
+            let br = Rect::from_min_size(Pos2::new(bx, row.top()), Vec2::new(bw, 42.0));
+            if self.pill(ui, br, "Pindai folder Musik", pal.card2, pal.text,
+                fid(13.5, 700), "local-scan-music".into()) && !self.local_scanning {
+                for d in &music_dirs { self.scan_local_folder(d.to_string_lossy().to_string()); }
+            }
+            bx += bw + 8.0;
+        }
+        if !self.store.local_folders.is_empty() {
+            let bw = 170.0;
+            let br = Rect::from_min_size(Pos2::new(bx, row.top()), Vec2::new(bw, 42.0));
+            if self.pill(ui, br, "Pindai ulang semua", pal.card2, pal.text,
+                fid(13.5, 700), "local-rescan".into()) && !self.local_scanning {
+                for f in self.store.local_folders.clone() { self.scan_local_folder(f); }
+            }
+            bx += bw + 8.0;
+        }
+        if !self.store.local_tracks.is_empty() {
+            let bw = 150.0;
+            let br = Rect::from_min_size(Pos2::new(bx, row.top()), Vec2::new(bw, 42.0));
+            if self.pill(ui, br, "Kosongkan daftar", pal.card2, pal.text,
+                fid(13.5, 700), "local-clear".into()) {
+                self.store.local_tracks.clear();
+                self.store.local_folders.clear();
+                self.store.save();
+                self.toast("Daftar musik lokal dikosongkan (file tidak dihapus)");
+            }
+        }
+        ui.add_space(8.0);
+        let tracks: Vec<Track> = self.store.local_tracks.iter()
+            .filter(|t| self.lib_match(&t.title, &t.artist))
+            .filter(|t| std::path::Path::new(&t.file).exists())
+            .cloned().collect();
+        if tracks.is_empty() {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
+            draw_text(&p, Pos2::new(r.left(), r.top()),
+                "Belum ada musik lokal.", fid(14.5, 600), pal.text);
+            draw_text(&p, Pos2::new(r.left(), r.top() + 24.0),
+                "Pindai folder di atas atau seret file musik ke jendela AdiPlay.",
+                fid(13.5, 400), pal.muted);
+            return;
+        }
+        let (hr2, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
+        draw_text(&p, Pos2::new(hr2.left(), hr2.top()),
+            &format!("{} lagu lokal", tracks.len()), fid(16.0, 800), pal.text);
+        draw_text(&p, Pos2::new(hr2.left(), hr2.top() + 26.0),
+            &self.store.local_folders.join("  •  "), fid(12.0, 400), pal.muted);
+        self.play_shuffle_btns(ui, hr2.right(), hr2.top(), &tracks, "Musik lokal", pal, "local");
+        for (i, t) in tracks.iter().enumerate() {
+            self.track_row(ui, t, &tracks, Some(i + 1), &fmt_t(t.dur), pal, "local");
+        }
+    }
     fn page_playlist(&mut self, ui: &mut egui::Ui, idx: usize, pal: &Pal) {
         let w = ui.available_width();
         let p = ui.painter().clone();
@@ -4574,27 +5224,69 @@ impl App {
         let w = ui.available_width();
         let p = ui.painter().clone();
         let prof = self.store.profile_stats();
+        let period_days = match self.stats_period { 0 => Some(30), 1 => Some(365), _ => None };
+        let period_label = match self.stats_period {
+            0 => "30 hari terakhir", 1 => "1 tahun terakhir", _ => "semua waktu",
+        };
+        // offset zona lokal dari chrono (detik dari UTC)
+        let tz = { use chrono::Offset; chrono::Local::now().offset().fix().local_minus_utc() as i64 };
+        let wrapped = core_a::compute_wrapped(
+            &self.store.wrapped_events(), store::now_secs(), period_days, tz);
+        let has_events = wrapped.total_plays > 0;
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 150.0), Sense::hover());
-        grad(&p, hr, 8.0, darken(pal.accent, 0.45), pal.panel);
+        grad(&p, hr, 12.0, darken(pal.accent, 0.45), pal.panel);
         draw_text(&p, Pos2::new(hr.left() + 20.0, hr.top() + 18.0), "ADI PLAY WRAPPED",
             fid(12.0, 800), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
         draw_text(&p, Pos2::new(hr.left() + 20.0, hr.top() + 40.0), "Statistik dengarmu",
             fid(30.0, 900), Color32::WHITE);
+        let total_min = if has_events {
+            (wrapped.total_secs / 60.0).round() as u64
+        } else { prof.total_minutes };
+        let total_plays = if has_events { wrapped.total_plays as u64 } else { prof.total_plays };
         draw_text(&p, Pos2::new(hr.left() + 20.0, hr.top() + 84.0),
-            &format!("{}× diputar • {} menit mendengar", fmt_num(prof.total_plays), fmt_num(prof.total_minutes)),
+            &format!("{}× diputar • {} menit mendengar • {}",
+                fmt_num(total_plays), fmt_num(total_min), period_label),
             fid(15.0, 700), Color32::from_rgba_unmultiplied(255, 255, 255, 225));
         draw_text(&p, Pos2::new(hr.left() + 20.0, hr.top() + 110.0),
-            &format!("{} lagu unik • {} artis", prof.unique_songs, prof.artist_count),
+            &format!("{} lagu unik • {} artis • {} favorit • {} unduhan ({})",
+                if has_events { wrapped.unique_songs } else { prof.unique_songs },
+                if has_events { wrapped.unique_artists } else { prof.artist_count },
+                prof.favorites, prof.downloads, fmt_bytes(prof.downloads_bytes)),
             fid(13.5, 400), Color32::from_rgba_unmultiplied(255, 255, 255, 190));
-        ui.add_space(16.0);
-        // kartu angka
-        let cards = [
-            (fmt_num(prof.total_plays), "total putar"),
-            (fmt_num(prof.total_minutes), "menit dengar"),
-            (prof.unique_songs.to_string(), "lagu unik"),
-            (prof.artist_count.to_string(), "artis"),
-            (prof.favorites.to_string(), "favorit"),
-            (fmt_bytes(prof.downloads_bytes), "unduhan"),
+        ui.add_space(14.0);
+        // pilihan periode
+        {
+            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
+            let mut cx = row.left();
+            for (i, label) in ["30 hari", "1 tahun", "Semua"].iter().enumerate() {
+                let bw = text_w(&p, label, fid(13.5, 700)) + 30.0;
+                let br = Rect::from_min_size(Pos2::new(cx, row.top()), Vec2::new(bw, 36.0));
+                let active = self.stats_period == i;
+                if self.pill(ui, br, label,
+                    if active { Color32::WHITE } else { pal.card2 },
+                    if active { Color32::BLACK } else { pal.text },
+                    fid(13.5, 700), format!("stats-period-{}", i)) {
+                    self.stats_period = i;
+                }
+                cx += bw + 8.0;
+            }
+        }
+        ui.add_space(14.0);
+        let peak_txt = wrapped.peak_hour
+            .map(|h| format!("{:02}.00", h)).unwrap_or_else(|| "–".into());
+        let cards: Vec<(String, String)> = vec![
+            (fmt_num(total_plays), "total putar".into()),
+            (fmt_num(total_min), "menit dengar".into()),
+            (format!("{}", if has_events { wrapped.unique_songs } else { prof.unique_songs }), "lagu unik".into()),
+            (format!("{}", if has_events { wrapped.unique_artists } else { prof.artist_count }), "artis".into()),
+            (format!("{}", wrapped.active_days), "hari aktif".into()),
+            (format!("{} hari", wrapped.streak_days), "streak sekarang".into()),
+            (format!("{:.0} mnt", wrapped.avg_minutes_per_active_day), "rata-rata / hari aktif".into()),
+            (peak_txt, "jam paling sering".into()),
+            (format!("{:.0}%", wrapped.repeat_rate * 100.0), "putar ulang lagu sama".into()),
+            (format!("{}", wrapped.discoveries), "lagu baru ditemukan".into()),
+            (fmt_t(wrapped.longest_session_secs), "sesi terpanjang".into()),
+            (fmt_bytes(prof.downloads_bytes), "unduhan offline".into()),
         ];
         let cols = 3usize;
         let gap = 12.0;
@@ -4608,7 +5300,8 @@ impl App {
                           gr.top() + (i / cols) as f32 * (92.0 + gap)),
                 Vec2::new(cw, 92.0));
             rrect(&p, r, 10.0, pal.card);
-            draw_text(&p, Pos2::new(r.left() + 16.0, r.top() + 14.0), num, fid(26.0, 900), pal.accent);
+            draw_text(&p, Pos2::new(r.left() + 16.0, r.top() + 14.0),
+                &trunc(&p, num, fid(26.0, 900), cw - 28.0), fid(26.0, 900), pal.accent);
             draw_text(&p, Pos2::new(r.left() + 16.0, r.top() + 52.0), label, fid(13.0, 600), pal.muted);
         }
         // bagikan Wrapped
@@ -4617,26 +5310,86 @@ impl App {
         let br = Rect::from_min_size(row.min, Vec2::new(220.0, 46.0));
         if self.pill(ui, br, "Bagikan Wrapped", pal.accent, Color32::BLACK,
             fid(14.5, 800), "stats-share".into()) {
-            let top = self.top_song_tracks(1).into_iter().next();
+            let top = wrapped.top_songs.first().cloned()
+                .or_else(|| self.top_song_tracks(1).into_iter().next()
+                    .map(|(t, n)| (t.id, t.title, t.artist, n as usize, 0.0)));
             let (track, lines) = match top {
-                Some((t, plays)) => (t.clone(), vec![
-                    format!("{}× diputar • {} menit", fmt_num(prof.total_plays), fmt_num(prof.total_minutes)),
-                    format!("Lagu teratas: {} ({}×)", t.title, plays),
-                ]),
+                Some((id, title, artist, plays, _)) => {
+                    let thumb = self.store.stats.get(&id).map(|s| s.thumb.clone()).unwrap_or_default();
+                    (Track { id, title: title.clone(), artist, thumb, dur: 0.0, file: String::new() },
+                     vec![
+                        format!("{}× diputar • {} menit • {}", fmt_num(total_plays), fmt_num(total_min), period_label),
+                        format!("Lagu teratas: {} ({}×)", title, plays),
+                        format!("Streak {} hari • jam favorit {}", wrapped.streak_days,
+                            wrapped.peak_hour.map(|h| format!("{:02}.00", h)).unwrap_or_else(|| "–".into())),
+                     ])
+                }
                 None => (Track { id: String::new(), title: "AdiPlay Wrapped".into(),
                     artist: "Adi".into(), thumb: String::new(), dur: 0.0, file: String::new() },
-                    vec![format!("{}× diputar", fmt_num(prof.total_plays))]),
+                    vec![format!("{}× diputar", fmt_num(total_plays))]),
             };
             self.share_open(track, lines);
         }
-        // lagu teratas
-        let top = self.top_song_tracks(20);
-        if !top.is_empty() {
+        if !has_events && prof.total_plays == 0 {
+            ui.add_space(16.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
+            draw_text(&p, Pos2::new(r.left(), r.top()),
+                "Belum ada statistik. Putar lagu, nanti Wrapped-mu terbentuk di sini.",
+                fid(14.5, 400), pal.muted);
+            ui.add_space(24.0);
+            return;
+        }
+        // pola dengar: hari + jam
+        if has_events {
+            ui.add_space(20.0);
+            self.section_head(ui, "Pola dengar", "Kapan kamu paling sering mendengar", pal);
+            let days = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
+            let max_day = wrapped.weekday_secs.iter().copied().fold(1.0f64, f64::max);
+            let (dr, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::hover());
+            let col_w = w / 7.0;
+            for i in 0..7 {
+                let frac = (wrapped.weekday_secs[i] / max_day) as f32;
+                let bh = 8.0 + frac * 52.0;
+                let bar = Rect::from_min_size(
+                    Pos2::new(dr.left() + i as f32 * col_w + col_w * 0.22, dr.top() + 62.0 - bh),
+                    Vec2::new(col_w * 0.56, bh));
+                rrect(&p, bar, 4.0, if frac > 0.95 { pal.accent } else { pal.card2 });
+                draw_text(&p, Pos2::new(dr.left() + i as f32 * col_w + col_w * 0.22, dr.top() + 70.0),
+                    days[i], fid(12.0, 700), pal.muted);
+            }
+            let max_hour = wrapped.hour_secs.iter().copied().fold(1.0f64, f64::max);
+            let (hr2, _) = ui.allocate_exact_size(Vec2::new(w, 84.0), Sense::hover());
+            let col_w = w / 24.0;
+            for h in 0..24 {
+                let frac = (wrapped.hour_secs[h] / max_hour) as f32;
+                let bh = 4.0 + frac * 44.0;
+                let bar = Rect::from_min_size(
+                    Pos2::new(hr2.left() + h as f32 * col_w + 1.0, hr2.top() + 52.0 - bh),
+                    Vec2::new((col_w - 3.0).max(2.0), bh));
+                rrect(&p, bar, 2.0,
+                    if Some(h) == wrapped.peak_hour { pal.accent } else { pal.card2 });
+                if h % 6 == 0 {
+                    draw_text(&p, Pos2::new(hr2.left() + h as f32 * col_w, hr2.top() + 60.0),
+                        &format!("{:02}", h), fid(11.0, 600), pal.muted);
+                }
+            }
+        }
+        // lagu teratas (Wrapped periode ini; fallback stats lama)
+        let top_tracks: Vec<(Track, usize)> = if has_events {
+            wrapped.top_songs.iter().map(|(id, title, artist, plays, _)| {
+                let thumb = self.store.stats.get(id).map(|s| s.thumb.clone()).unwrap_or_default();
+                (Track { id: id.clone(), title: title.clone(), artist: artist.clone(),
+                    thumb, dur: 0.0, file: String::new() }, *plays)
+            }).collect()
+        } else {
+            self.top_song_tracks(20).into_iter().map(|(t, n)| (t, n as usize)).collect()
+        };
+        if !top_tracks.is_empty() {
             ui.add_space(20.0);
             self.section_head(ui, "Lagu teratas", "Paling sering kamu putar", pal);
-            let tracks: Vec<Track> = top.iter().map(|(t, _)| t.clone()).collect();
-            let max_plays = top.first().map(|(_, n)| *n).unwrap_or(1).max(1);
-            for (i, (t, plays)) in top.iter().enumerate() {
+            let tracks: Vec<Track> = top_tracks.iter().map(|(t, _)| t.clone()).collect();
+            let max_plays = top_tracks.first().map(|(_, n)| *n).unwrap_or(1).max(1);
+            for (i, (t, plays)) in top_tracks.iter().enumerate() {
                 self.track_row(ui, t, &tracks, Some(i + 1), &format!("{}×", plays), pal, "stats-top");
                 let (bar_r, _) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
                 let bar = Rect::from_min_size(Pos2::new(bar_r.left() + 44.0, bar_r.top()),
@@ -4645,7 +5398,11 @@ impl App {
             }
         }
         // artis teratas
-        let artists = self.store.top_artists(10);
+        let artists: Vec<(String, usize)> = if has_events {
+            wrapped.top_artists.iter().map(|(n, plays, _)| (n.clone(), *plays)).collect()
+        } else {
+            self.store.top_artists(10).into_iter().map(|(n, c)| (n, c as usize)).collect()
+        };
         if !artists.is_empty() {
             ui.add_space(20.0);
             self.section_head(ui, "Artis teratas", "", pal);
@@ -4670,13 +5427,6 @@ impl App {
                 rrect(&p, bar, 3.0, pal.accent);
                 if resp.clicked() { self.open_artist(name.clone()); }
             }
-        }
-        if prof.total_plays == 0 {
-            ui.add_space(16.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
-            draw_text(&p, Pos2::new(r.left(), r.top()),
-                "Belum ada statistik. Putar lagu, nanti Wrapped-mu terbentuk di sini.",
-                fid(14.5, 400), pal.muted);
         }
         ui.add_space(24.0);
     }
@@ -4771,6 +5521,18 @@ impl App {
         draw_text(&p, Pos2::new(hr.left(), hr.top() + 36.0),
             &format!("AdiPlay {} • tanpa iklan, tanpa login", VERSION), fid(13.0, 400), pal.muted);
         ui.add_space(6.0);
+        if !self.shot_integrations.is_empty() {
+            match self.shot_integrations.as_str() {
+                "theme" => self.settings_theme_json(ui, pal),
+                "discord" => self.settings_discord(ui, pal),
+                "lastfm" => self.settings_lastfm(ui, pal),
+                "cast" => self.settings_cast(ui, pal),
+                "audd" => self.settings_audd(ui, pal),
+                _ => self.settings_integrations(ui, pal),
+            }
+            ui.add_space(24.0);
+            return;
+        }
 
         self.settings_section(ui, "Pemutaran", pal);
         if let Some(v) = self.toggle_row(ui, "Kualitas audio",
@@ -4849,6 +5611,7 @@ impl App {
         if let Some(v) = self.toggle_row(ui, "Tema terang",
             "Tampilan terang atau gelap", self.store.light, "TERANG", "GELAP", pal, "set-theme") {
             self.store.light = v;
+            self.clear_custom_theme();
             self.store.save();
         }
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::hover());
@@ -4882,9 +5645,105 @@ impl App {
             draw_text(&p, Pos2::new(c.x + 26.0, c.y - 9.0), label, fid(13.5, 600), pal.muted);
             if resp.clicked() {
                 self.store.accent = name.to_string();
+                self.clear_custom_theme();
                 self.store.save();
             }
             cx += 118.0;
+        }
+
+        self.settings_section(ui, "Equalizer & normalisasi", pal);
+        if let Some(v) = self.toggle_row(ui, "Normalisasi volume",
+            "Samakan keras antar lagu (maks +4 dB, limiter aman anti-clipping)",
+            self.store.normalize, "NYALA", "MATI", pal, "set-normalize") {
+            self.store.normalize = v;
+            self.store.save();
+            self.apply_player_settings();
+            self.toast(if v { "Normalisasi nyala (default aman)" } else { "Normalisasi mati" });
+        }
+        // preset EQ (bungkus baris)
+        {
+            let (r0, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+            draw_text(&p, Pos2::new(r0.left(), r0.top() + 4.0),
+                &format!("Preset EQ: {}", self.store.eq_preset), fid(15.5, 700), pal.text);
+            let mut cx = r0.left();
+            let mut cy = r0.bottom() + 4.0;
+            let (prow, _) = ui.allocate_exact_size(Vec2::new(w, 92.0), Sense::hover());
+            cy = prow.top();
+            for preset in core_a::EQ_PRESETS {
+                let bw = text_w(&p, preset.name, fid(13.0, 700)) + 26.0;
+                if cx + bw > prow.right() { cx = prow.left(); cy += 44.0; }
+                let br = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(bw, 38.0));
+                let active = self.store.eq_preset == preset.name;
+                if self.pill(ui, br, preset.name,
+                    if active { pal.accent } else { pal.card2 },
+                    if active { Color32::BLACK } else { pal.text },
+                    fid(13.0, 700), format!("eq-preset-{}", preset.name)) {
+                    self.store.eq_preset = preset.name.to_string();
+                    self.store.eq_gains = preset.gains;
+                    self.store.save();
+                    self.apply_player_settings();
+                    self.toast(format!("EQ {}", preset.name));
+                }
+                cx += bw + 8.0;
+            }
+        }
+        // slider 5 band
+        for i in 0..5 {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+            draw_text(&p, Pos2::new(r.left(), r.top() + 10.0),
+                core_a::EQ_BAND_LABELS[i], fid(14.0, 700), pal.text);
+            let gain = self.store.eq_gains[i];
+            let bar = Rect::from_min_size(Pos2::new(r.left() + 92.0, r.top() + 19.0),
+                Vec2::new((w - 92.0 - 86.0).max(120.0), 6.0));
+            // garis tengah 0 dB
+            p.line_segment([Pos2::new(bar.center().x, bar.top() - 6.0),
+                Pos2::new(bar.center().x, bar.bottom() + 6.0)],
+                Stroke::new(1.0, pal.muted));
+            let val = (gain + 12.0) / 24.0;
+            if let Some(v) = self.slider(ui, bar, val, pal, &format!("eq-band-{}", i)) {
+                let db = (v * 24.0 - 12.0).round();
+                if (db - gain).abs() >= 0.5 {
+                    self.store.eq_gains[i] = core_a::clamp_eq_gain(db);
+                    self.store.eq_preset = "Kustom".into();
+                    self.store.save();
+                    self.apply_player_settings();
+                }
+            }
+            draw_text(&p, Pos2::new(r.right() - 72.0, r.top() + 10.0),
+                &format!("{:+.0} dB", gain), fid(13.5, 700),
+                if gain == 0.0 { pal.muted } else { pal.accent });
+        }
+        {
+            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::hover());
+            let br = Rect::from_min_size(row.min, Vec2::new(150.0, 42.0));
+            if self.pill(ui, br, "Reset EQ datar", pal.card2, pal.text,
+                fid(13.5, 700), "eq-reset".into()) {
+                self.store.eq_gains = [0.0; 5];
+                self.store.eq_preset = "Datar".into();
+                self.store.save();
+                self.apply_player_settings();
+                self.toast("EQ datar");
+            }
+            draw_text(&p, Pos2::new(row.left() + 164.0, row.top() + 12.0),
+                "Preamp otomatis + limiter 0,89 menjaga preset agresif tetap aman.",
+                fid(12.5, 400), pal.muted);
+        }
+        if let Some(v) = self.toggle_row(ui, "Prefetch luas (klik cepat)",
+            "Hangatkan antrean/radio/beranda/cari di latar; mode Hemat hanya antrean",
+            self.store.prefetch_wide, "NYALA", "MATI", pal, "set-prefetch-wide") {
+            self.store.prefetch_wide = v;
+            self.store.save();
+        }
+        {
+            let lat = core_a::latency_stats(&self.store.click_latency_ms);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+            let txt = if lat.count == 0 {
+                "Latensi klik → bunyi: belum ada sampel (putar lagu, nanti terukur di sini)".to_string()
+            } else {
+                format!("Latensi klik → bunyi: terakhir {} ms • median {} ms • p95 {} ms ({} sampel)",
+                    lat.last_ms, lat.median_ms, lat.p95_ms, lat.count)
+            };
+            draw_text(&p, Pos2::new(r.left(), r.top() + 4.0), &txt, fid(13.0, 600), pal.muted);
         }
 
         self.settings_section(ui, "Sleep timer", pal);
@@ -5052,6 +5911,8 @@ impl App {
                 draw_text(&p, Pos2::new(r.left(), r.top() + i as f32 * 19.0), l, fid(13.0, 600), pal.accent);
             }
         }
+
+        self.settings_integrations(ui, pal);
 
         self.settings_section(ui, "Pembaruan", pal);
         {
@@ -5316,9 +6177,9 @@ impl App {
     fn np_panel(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal, ctx: &egui::Context) {
         let p = ui.painter().clone();
         let base = self.cover_base();
-        grad_v(&p, rect, 18.0, mix(darken(base, 0.08), pal.panel, 0.30), pal.panel);
-        self.cover_blur_bg(ui, rect, 18.0, 105);
-        grad_v(&p, rect, 18.0, Color32::from_rgba_unmultiplied(18,18,18,52),
+        grad_v(&p, rect, 12.0, mix(darken(base, 0.08), pal.panel, 0.30), pal.panel);
+        self.cover_blur_bg(ui, rect, 12.0, 105);
+        grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(18,18,18,52),
             Color32::from_rgba_unmultiplied(18,18,18,205));
         let x = rect.left() + 14.0;
         let w = rect.width() - 28.0;
@@ -5699,6 +6560,30 @@ impl App {
                 fid(12.5, 700), "lyr-share".into()) { act = Some("share"); }
         }
         y += 40.0;
+        {
+            let roman_on = self.store.lyric_romanize;
+            let roman_label = if roman_on { "Romanisasi NYALA" } else { "Romanisasi" };
+            let bw = (text_w(&p, roman_label, fid(12.5, 800)) + 22.0).min(w * 0.48);
+            let br = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(bw, 34.0));
+            if self.pill(ui, br, roman_label,
+                if roman_on { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) },
+                if roman_on { Color32::BLACK } else { Color32::WHITE },
+                fid(12.5, 800), "lyr-romanize".into()) { act = Some("romanize"); }
+            let tr_label = match self.store.lyric_translate.as_str() {
+                "id" => if self.lyrics_translate_loading { "Terjemahan ID…" } else { "Terjemahan: Indonesia" },
+                "en" => if self.lyrics_translate_loading { "Terjemahan EN…" } else { "Terjemahan: English" },
+                _ => "Terjemahan: mati",
+            };
+            let br = Rect::from_min_size(Pos2::new(rect.left() + bw + 8.0, y),
+                Vec2::new((rect.right() - rect.left() - bw - 8.0).max(90.0), 34.0));
+            if self.pill(ui, br, tr_label,
+                if self.store.lyric_translate.is_empty() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                } else { pal.accent },
+                if self.store.lyric_translate.is_empty() { Color32::WHITE } else { Color32::BLACK },
+                fid(12.5, 700), "lyr-translate".into()) { act = Some("translate"); }
+        }
+        y += 42.0;
         if !self.lyrics_source.is_empty() {
             draw_text(&p, Pos2::new(rect.left(), y),
                 &format!("Sumber lirik: {}", self.lyrics_source), fid(11.5, 400),
@@ -5718,6 +6603,27 @@ impl App {
             }
             Some("retry") => {
                 if let Some(c) = cur.clone() { self.fetch_lyrics(&c, true); }
+            }
+            Some("romanize") => {
+                self.store.lyric_romanize = !self.store.lyric_romanize;
+                self.store.save();
+                if self.store.lyric_romanize { self.refresh_lyric_roman(); }
+                self.toast(if self.store.lyric_romanize {
+                    "Romanisasi nyala (Hangul/kana/Siril/Yunani/Arab → Latin)"
+                } else { "Romanisasi mati" });
+            }
+            Some("translate") => {
+                self.store.lyric_translate = match self.store.lyric_translate.as_str() {
+                    "" => "id".into(), "id" => "en".into(), _ => String::new(),
+                };
+                self.store.save();
+                if self.store.lyric_translate.is_empty() {
+                    self.lyrics_translated.clear();
+                    self.toast("Terjemahan lirik mati");
+                } else {
+                    self.toast("Menerjemahkan lirik (teks dikirim ke MyMemory)…");
+                    self.fetch_lyric_translation();
+                }
             }
             Some("offset-") | Some("offset+") => {
                 if let Some(c) = cur.clone() {
@@ -5773,16 +6679,43 @@ impl App {
                     let weight = if av > 0.4 { 800 } else { 700 };
                     let lines = wrap2(&p, line, fid(fsize, weight), w - 8.0);
                     let lh = fsize * 1.32;
-                    let h = lines.len() as f32 * lh + 12.0;
+                    let roman = if self.store.lyric_romanize {
+                        self.lyrics_roman.get(i).cloned().unwrap_or_default()
+                    } else { String::new() };
+                    let roman = if roman == *line { String::new() } else { roman };
+                    let trans = self.lyrics_translated.get(i).cloned().unwrap_or_default();
+                    let trans = if trans == *line { String::new() } else { trans };
+                    let sub_h = (if roman.is_empty() { 0.0 } else { 21.0 })
+                        + (if trans.is_empty() { 0.0 } else { 21.0 });
+                    let h = lines.len() as f32 * lh + 12.0 + sub_h;
                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     if is_active && scroll_to_active {
                         ui.scroll_to_rect(r, Some(egui::Align::Center));
                     }
-                    let alpha = (102.0 + 153.0 * ease_out_cubic(av)) as u8;
+                    // v2.9.9: masa lalu 0,72 / aktif 1,0 / mendatang 0,38
+                    let base_alpha = match active {
+                        Some(a) if i < a => 184.0,
+                        Some(a) if i == a => 255.0,
+                        _ => 97.0,
+                    };
+                    let alpha = (base_alpha + (255.0 - base_alpha) * ease_out_cubic(av)) as u8;
                     let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
                     for (li, l) in lines.iter().enumerate() {
                         draw_text(&p, Pos2::new(r.left(), r.top() + li as f32 * lh), l,
                             fid(fsize, weight), col);
+                    }
+                    let mut sy = r.top() + lines.len() as f32 * lh + 2.0;
+                    if !roman.is_empty() {
+                        draw_text(&p, Pos2::new(r.left(), sy),
+                            &trunc(&p, &roman, fid(14.5, 600), w - 8.0), fid(14.5, 600),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 165));
+                        sy += 21.0;
+                    }
+                    if !trans.is_empty() {
+                        draw_text(&p, Pos2::new(r.left(), sy),
+                            &trunc(&p, &trans, fid(14.5, 600), w - 8.0), fid(14.5, 600),
+                            Color32::from_rgba_unmultiplied(
+                                pal.accent.r(), pal.accent.g(), pal.accent.b(), 225));
                     }
                     if self.hit(ui, r, format!("lyr-{}", i)).clicked() {
                         if self.player_started { self.player.seek(*t); }
@@ -5790,14 +6723,35 @@ impl App {
                 }
             } else if !plain.is_empty() {
                 let fsize = if karaoke { 24.0 } else { 20.0 };
-                for line in &plain {
+                for (idx, line) in plain.iter().enumerate() {
                     if line.trim().is_empty() { ui.add_space(12.0); continue; }
                     let lines = wrap2(&p, line, fid(fsize, 600), w - 8.0);
-                    let h = lines.len() as f32 * (fsize * 1.4) + 6.0;
+                    let roman = if self.store.lyric_romanize {
+                        self.lyrics_roman.get(idx).cloned().unwrap_or_default()
+                    } else { String::new() };
+                    let roman = if roman == *line { String::new() } else { roman };
+                    let trans = self.lyrics_translated.get(idx).cloned().unwrap_or_default();
+                    let trans = if trans == *line { String::new() } else { trans };
+                    let sub_h = (if roman.is_empty() { 0.0 } else { 21.0 })
+                        + (if trans.is_empty() { 0.0 } else { 21.0 });
+                    let h = lines.len() as f32 * (fsize * 1.4) + 6.0 + sub_h;
                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     for (li, l) in lines.iter().enumerate() {
                         draw_text(&p, Pos2::new(r.left(), r.top() + li as f32 * fsize * 1.4), l,
                             fid(fsize, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 215));
+                    }
+                    let mut sy = r.top() + lines.len() as f32 * fsize * 1.4;
+                    if !roman.is_empty() {
+                        draw_text(&p, Pos2::new(r.left(), sy),
+                            &trunc(&p, &roman, fid(14.5, 600), w - 8.0), fid(14.5, 600),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 165));
+                        sy += 21.0;
+                    }
+                    if !trans.is_empty() {
+                        draw_text(&p, Pos2::new(r.left(), sy),
+                            &trunc(&p, &trans, fid(14.5, 600), w - 8.0), fid(14.5, 600),
+                            Color32::from_rgba_unmultiplied(
+                                pal.accent.r(), pal.accent.g(), pal.accent.b(), 225));
                     }
                 }
             } else {
@@ -5818,9 +6772,9 @@ impl App {
     fn mini_player(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal, ctx: &egui::Context) {
         let p = ui.painter().clone();
         let base = self.cover_base();
-        rrect(&p, rect, 20.0, Color32::BLACK);
-        self.cover_blur_bg(ui, rect, 20.0, 88);
-        grad_v(&p, rect, 20.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 96),
+        rrect(&p, rect, 12.0, Color32::BLACK);
+        self.cover_blur_bg(ui, rect, 12.0, 88);
+        grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 96),
             Color32::from_rgba_unmultiplied(10,10,10,150));
         p.line_segment([Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), rect.top())],
             Stroke::new(1.0, Color32::from_rgb(0x28,0x28,0x28)));
@@ -6385,7 +7339,7 @@ impl App {
         }
         let mut action: Option<&str> = None;
         let mut new_pos: Option<[f32; 2]> = None;
-        let pal2 = Pal::new(self.store.light, &self.store.accent);
+        let pal2 = self.current_pal();
         let textures = &self.textures;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("adiplay-pip"), builder, |ctx, _class| {
@@ -6485,6 +7439,21 @@ impl eframe::App for App {
         ensure_icons(ctx);
         self.frame += 1;
         self.handle_msgs(ctx);
+        self.maybe_prefetch_wide();
+        // seret file/folder musik lokal ke jendela
+        {
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+                i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+            });
+            if !dropped.is_empty() {
+                for path in dropped {
+                    self.scan_local_folder(path.to_string_lossy().to_string());
+                }
+                self.page = Page::Library;
+                self.lib_tab = 6;
+                self.toast("Memindai file/folder yang diseret…");
+            }
+        }
         // logo tertanam
         if !self.textures.contains_key("logo://mark") && !self.thumb_pending.contains("logo://mark") {
             self.thumb_pending.insert("logo://mark".into());
@@ -6575,12 +7544,30 @@ impl eframe::App for App {
             if st.playing && !st.buffering && self.current.is_some() {
                 self.listen_pending += dt * self.store.speed as f64;
             }
+            self.integ_tick(st.playing && !st.buffering, dt);
             if self.listen_pending >= 10.0 {
                 self.flush_listen();
                 self.store.save();
             }
             if self.player_started && self.persist_last.elapsed().as_secs() >= 10 {
+                // posisi episode podcast untuk lanjut nanti
+                if let Some(cur) = self.current.clone() {
+                    if cur.id.starts_with("pod:") && st.pos > 5.0 {
+                        self.store.podcast_positions.insert(cur.id.clone(), st.pos);
+                    }
+                }
                 self.persist_queue();
+            }
+            // ukur latensi klik -> bunyi pertama
+            if let Some((cid, at)) = self.click_at.clone() {
+                if st.current_id == cid && st.first_sound_ms > 0 {
+                    let wall = at.elapsed().as_millis() as u64;
+                    self.store.record_click_latency(wall.max(st.first_sound_ms));
+                    self.store.save();
+                    self.click_at = None;
+                } else if at.elapsed().as_secs() > 30 {
+                    self.click_at = None;
+                }
             }
         }
         // sleep timer
@@ -6674,7 +7661,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        let pal = Pal::new(self.store.light, &self.store.accent);
+        let pal = self.current_pal();
         let full = ctx.screen_rect();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
@@ -6709,9 +7696,9 @@ impl eframe::App for App {
                 // tengah
                 let center = Rect::from_min_size(Pos2::new(cx, body.top()),
                     Vec2::new(center_w.max(320.0), body.height()));
-                rrect(&p, center.translate(Vec2::new(0.0,4.0)), 20.0, Color32::from_rgba_unmultiplied(0,0,0,90));
-                rrect(&p, center, 20.0, pal.panel);
-                rrect_stroke(&p, center, 20.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+                rrect(&p, center.translate(Vec2::new(0.0,4.0)), 12.0, Color32::from_rgba_unmultiplied(0,0,0,90));
+                rrect(&p, center, 12.0, pal.panel);
+                rrect_stroke(&p, center, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(center));
                 child.set_clip_rect(center);
                 let tb = Rect::from_min_size(Pos2::new(center.left() + 24.0, center.top() + 12.0),
@@ -6730,8 +7717,12 @@ impl eframe::App for App {
                     Pos2::new(center.right() - 24.0, center.bottom() - 8.0));
                 let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
                 page_ui.set_clip_rect(content);
-                egui::ScrollArea::vertical().id_salt(format!("page-{:?}", self.page))
-                    .show(&mut page_ui, |ui| {
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt(format!("page-{:?}", self.page));
+                if self.shot.as_ref().map(|x| x.1.as_str()) == Some("eq") {
+                    scroll = scroll.vertical_scroll_offset(980.0);
+                }
+                scroll.show(&mut page_ui, |ui| {
                         ui.set_width(content.width());
                         match self.page {
                             Page::Home => self.page_home(ui, &pal),
@@ -6855,8 +7846,41 @@ fn setup_fonts(ctx: &egui::Context) {
     add("fig7", include_bytes!("../assets/Figtree-700.ttf"));
     add("fig8", include_bytes!("../assets/Figtree-800.ttf"));
     add("fig9", include_bytes!("../assets/Figtree-900.ttf"));
-    fonts.families.insert(FontFamily::Proportional,
-        vec!["fig".to_string(), "Ubuntu-Light".to_string()]);
+    // Fallback aksara non-Latin dari font sistem (Hangul/kana/hanzi/
+    // Siril/Yunani/Arab/Ibrani): Figtree tidak punya glyph-nya, tanpa ini
+    // lirik Korea/Jepang tampil "???". Windows: Malgun/Yu Gothic/YaHei/
+    // Segoe UI; Linux: Noto Sans CJK + Noto Sans.
+    let mut fallbacks: Vec<String> = Vec::new();
+    let candidates: &[&str] = &[
+        "C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\YuGothM.ttc",
+        "C:\\Windows\\Fonts\\msgothic.ttc", "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ];
+    for (i, path) in candidates.iter().enumerate() {
+        if fallbacks.len() >= 4 { break; }
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.len() > 64 * 1024 * 1024 { continue; }
+            let name = format!("sys-fallback-{}", i);
+            fonts.font_data.insert(name.clone(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            fallbacks.push(name);
+        }
+    }
+    if !fallbacks.is_empty() {
+        for fam in ["fig", "fig6", "fig7", "fig8", "fig9"] {
+            if let Some(list) = fonts.families.get_mut(&FontFamily::Name(fam.into())) {
+                for fb in &fallbacks { list.push(fb.clone()); }
+            }
+        }
+    }
+    let mut proportional = vec!["fig".to_string(), "Ubuntu-Light".to_string()];
+    proportional.extend(fallbacks);
+    fonts.families.insert(FontFamily::Proportional, proportional);
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
     style.visuals.dark_mode = true;

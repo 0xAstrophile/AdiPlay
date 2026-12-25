@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AdiPlay-Native MSI installer (WiX Toolset v4/v5 schema).
+
+  Build (see docs/PACKAGING.md):
+    dotnet tool install (global) wix 5.0.2
+    wix extension add (global) WixToolset.UI.wixext/5.0.2
+    wix build packaging/wix/AdiPlay.wxs (arch x64, UI extension)
+      define Version=3.1.3
+      define ExePath=dist/AdiPlay-Native.exe
+      define IconPath=assets/icon.ico
+      define LicensePath=packaging/wix/License.rtf
+      output dist/AdiPlay-Native.msi
+
+  packaging/build-msi.ps1 wraps exactly that and fills the variables in
+  from Cargo.toml, so the version can never drift from the app version.
+
+  Design notes:
+  * Per-user install (Scope="perUser", no administrator rights), like
+    the NSIS installer. The app lands in %LOCALAPPDATA%\AdiPlay, while
+    the library (store.json and downloads) stays in
+    %LOCALAPPDATA%\AdiPlay-Native, so upgrades replace only the EXE and
+    an uninstall never touches the library. Pick ONE installer (NSIS,
+    MSI, or MSIX); do not stack them.
+  * UpgradeCode below is the permanent identity of this product line.
+    NEVER change it, or Windows will treat every release as a different
+    product and upgrades/uninstalls will break.
+  * MajorUpgrade makes a newer MSI replace an older one in place and
+    blocks silent downgrades.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="AdiPlay-Native"
+           Manufacturer="AdiPlay"
+           Version="$(var.Version)"
+           UpgradeCode="DFC42A9F-0E38-42DF-AFCF-16B8B5508E27"
+           Scope="perUser"
+           Compressed="yes"
+           InstallerVersion="500">
+    <SummaryInformation Description="AdiPlay-Native installer"
+                        Manufacturer="AdiPlay"
+                        Keywords="music player, AdiPlay, native" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AdiPlay-Native is already installed. Uninstall it first if you really want to go back to this version." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs entry: icon, publisher, links. -->
+    <Icon Id="AdiPlayIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AdiPlayIcon" />
+    <Property Id="ARPPUBLISHER" Value="AdiPlay" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/0xAstrophile/AdiPlay" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/0xAstrophile/AdiPlay/releases" />
+    <Property Id="ARPCOMMENTS" Value="Lightweight native Windows music player (Rust/egui). No WebView2, no ads, no login." />
+
+    <!-- Minimal wizard: welcome/license, progress, finish. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicensePath)" />
+
+    <Feature Id="Main" Title="AdiPlay-Native" Level="1">
+      <ComponentRef Id="AdiPlayExe" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!-- %LOCALAPPDATA%\AdiPlay (library data stays in %LOCALAPPDATA%\AdiPlay-Native) -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="AdiPlay">
+        <Component Id="AdiPlayExe" Guid="2C995D09-A4A0-4448-A5C7-30661846E077">
+          <File Id="AdiPlayExeFile"
+                Name="AdiPlay-Native.exe"
+                Source="$(var.ExePath)"
+                KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="5AE8461A-C174-436B-B216-0DE5269DFE37">
+        <Shortcut Id="DesktopShortcutLink"
+                  Name="AdiPlay-Native"
+                  Description="AdiPlay-Native music player"
+                  Target="[INSTALLFOLDER]AdiPlay-Native.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AdiPlayIcon" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\AdiPlay\AdiPlay-Native"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AdiPlayStartMenuFolder" Name="AdiPlay">
+        <Component Id="StartMenuShortcut" Guid="A857107B-EECE-4733-BDBC-F231950591BE">
+          <Shortcut Id="StartMenuShortcutLink"
+                    Name="AdiPlay-Native"
+                    Description="AdiPlay-Native music player"
+                    Target="[INSTALLFOLDER]AdiPlay-Native.exe"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="AdiPlayIcon" />
+          <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\AdiPlay\AdiPlay-Native"
+                         Name="StartMenuShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

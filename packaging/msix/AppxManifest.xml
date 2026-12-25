@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AdiPlay-Native MSIX package manifest (desktop bridge / full-trust Win32).
+
+  IMPORTANT - identity placeholders:
+  The Identity Name, Identity Publisher, and Properties PublisherDisplayName
+  below are PLACEHOLDERS for local/sideload builds. Before submitting to the
+  Microsoft Store they must be replaced, character for character, with the
+  three values Partner Center shows under
+  Product management > Product identity after the app name is reserved.
+  The Store re-signs the package, so a Store submission is uploaded
+  UNSIGNED; do not sign it with a self-signed certificate.
+
+  For sideloading outside the Store the package must be signed with a
+  certificate whose subject exactly matches Identity Publisher
+  (here: CN=AdiPlay), and that certificate must be trusted on the target
+  machine first. See docs/PACKAGING.md.
+
+  Version is a four-part MSIX version. The fourth part is reserved by the
+  Store and must stay 0 (3.1.3.0 for app version 3.1.3).
+  packaging/build-msix.ps1 and packaging/build-msix.py rewrite Version from
+  Cargo.toml at build time, so this file never needs a manual bump.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="AdiPlay"
+    Publisher="CN=AdiPlay"
+    Version="3.1.3.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>AdiPlay</DisplayName>
+    <PublisherDisplayName>AdiPlay</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="AdiPlay"
+      Executable="AdiPlay-Native.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="AdiPlay"
+        Description="Lightweight native music player. No ads, no login, no WebView."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile
+          Wide310x150Logo="Assets\Wide310x150Logo.png"
+          Square71x71Logo="Assets\Square71x71Logo.png"
+          Square310x310Logo="Assets\Square310x310Logo.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- Streaming, lyrics, and update checks need outbound internet. -->
+    <Capability Name="internetClient" />
+    <!-- Desktop bridge: the packaged Win32 executable runs full-trust. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
