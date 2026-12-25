@@ -122,22 +122,30 @@ uploaded anywhere, and there is no account to create.
 
 ## Screenshots
 
-| Home | Search |
+Fresh screenshots from **v3.2.2-native** (desktop) and the Android companion.
+
+| Home (dark) | Light theme |
 | --- | --- |
-| ![Home](docs/screenshots/home.png) | ![Search](docs/screenshots/search.png) |
-| **Lyrics** | **Library** |
-| ![Lyrics](docs/screenshots/lyrics.png) | ![Library](docs/screenshots/library.png) |
+| ![Home, dark theme](docs/screenshots/home.png) | ![Home, light theme](docs/screenshots/light.png) |
+| **First-launch profile name** | **Search — one box, results as you type** |
+| ![First launch asks for your profile name](docs/screenshots/profile-prompt.png) | ![Search with a single search box](docs/screenshots/search.png) |
+| **Mix track list** | **Now Playing hidden — clear show button** |
+| ![Mix opens its track list first](docs/screenshots/mix-detail.png) | ![Hidden Now Playing panel with show button](docs/screenshots/panel-hidden.png) |
+| **Synced lyrics, romanization + translation** | **Your Library** |
+| ![Lyrics with romanization and translation](docs/screenshots/lyrics.png) | ![Your Library](docs/screenshots/library.png) |
 | **Downloads** | **Settings** |
 | ![Downloads](docs/screenshots/downloads.png) | ![Settings](docs/screenshots/settings.png) |
-| **Mix track list** | |
-| ![Mix track list](docs/screenshots/mix-detail.png) | |
+
+**Accent themes — green, gold, purple, blue recolor the whole app:**
+
+![Four accent themes](docs/screenshots/accent-4-colors.png)
 
 <p align="center">
   <img src="docs/screenshots/sharecard.png" width="320" alt="Share card example"><br>
   <em>Share card (1080×1350 PNG)</em>
 </p>
 
-### Android
+### Android companion (APK v3.1.3)
 
 | Home | Search | Library |
 | --- | --- | --- |
