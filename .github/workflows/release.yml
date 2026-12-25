@@ -1,0 +1,248 @@
+# AdiPlay-Native release build for github.com/0xAstrophile/AdiPlay
+#
+# Pushing a version tag (for example v3.1.3) builds the real Windows MSVC
+# executable on a Windows runner, packages the NSIS installer and a portable
+# ZIP, writes SHA-256 and MD5 checksum files, and publishes everything as a
+# GitHub Release. Release notes come from the matching CHANGELOG.md section
+# when one exists, otherwise from the annotated tag message.
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+# Publishing a GitHub Release needs write access to repository contents.
+permissions:
+  contents: write
+
+# Never let two runs for the same tag publish at the same time.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Static CRT: one EXE, no Visual C++ redistributable DLLs next to it.
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  release:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          # Full history so the annotated tag message is available for
+          # the release notes.
+          fetch-depth: 0
+
+      - name: Verify the tag matches the application version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', '' -replace '-native$', ''
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read the package version from Cargo.toml."
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $version) {
+            throw "Tag $env:TAG does not match Cargo.toml version $cargoVersion. Bump Cargo.toml (and VERSION in src/main.rs) or retag."
+          }
+          $mainRs = Get-Content src/main.rs -Raw
+          if ($mainRs -notmatch 'const VERSION: &str = "([^"]+)";') {
+            throw "Could not read VERSION from src/main.rs."
+          }
+          $appVersion = $Matches[1]
+          if ($appVersion -notlike "v$version*") {
+            throw "Tag $env:TAG does not match VERSION `"$appVersion`" in src/main.rs. Update VERSION or retag."
+          }
+          Write-Host "Tag $env:TAG matches Cargo.toml $cargoVersion and app VERSION $appVersion."
+
+      - name: Install Rust stable (MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-msvc-crt-static
+
+      - name: Build AdiPlay-Native.exe (release, MSVC, static CRT)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+          $exe = "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe"
+          if (-not (Test-Path $exe)) { throw "Expected executable not found: $exe" }
+          Get-Item $exe | Format-List Name, Length, LastWriteTime
+
+      - name: Smoke test the executable (--version)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe").Path
+          # The release binary uses the Windows GUI subsystem, so check the
+          # exit code instead of captured console output.
+          $process = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) {
+            throw "AdiPlay-Native.exe --version exited with code $($process.ExitCode)."
+          }
+          Write-Host "Smoke test passed (exit code 0)."
+
+      - name: Install NSIS via Chocolatey
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          # 3010 means "installed, reboot suggested" and is not a failure.
+          if ($LASTEXITCODE -notin 0, 3010) {
+            throw "choco install nsis failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Build AdiPlay-Native-Setup.exe (NSIS)
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          # Keep the installer's DisplayVersion in sync with the tag without
+          # requiring a manual edit of installer.nsi for every release.
+          $nsi = Get-Content installer.nsi -Raw
+          $nsi = $nsi -replace '("DisplayVersion"\s+")[^"]+(")', "`${1}$version`${2}"
+          # utf8BOM so NSIS (Unicode True) reads the script encoding reliably.
+          Set-Content installer.nsi $nsi -Encoding utf8BOM
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )) {
+              if (Test-Path $candidate) { $makensis = $candidate; break }
+            }
+          }
+          if (-not $makensis) { throw "makensis.exe not found after installing NSIS." }
+          Write-Host "Using $makensis"
+          & $makensis installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE." }
+          if (-not (Test-Path "AdiPlay-Native-Setup.exe")) {
+            throw "NSIS did not produce AdiPlay-Native-Setup.exe."
+          }
+
+      - name: Package release assets and checksums
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\AdiPlay-Native.exe" "dist\AdiPlay-Native.exe"
+          Copy-Item "AdiPlay-Native-Setup.exe" "dist\AdiPlay-Native-Setup.exe"
+
+          $portable = "AdiPlay-Native-Portable-$env:TAG.zip"
+          Compress-Archive -Path "dist\AdiPlay-Native.exe" `
+            -DestinationPath "dist\$portable" -CompressionLevel Optimal -Force
+
+          foreach ($name in @("AdiPlay-Native.exe", "AdiPlay-Native-Setup.exe", $portable)) {
+            $path = Join-Path "dist" $name
+            foreach ($algorithm in @("SHA256", "MD5")) {
+              $hash = (Get-FileHash $path -Algorithm $algorithm).Hash.ToLowerInvariant()
+              $extension = $algorithm.ToLowerInvariant()
+              # "<hash>  <filename>" is the format sha256sum/md5sum expect.
+              Set-Content "$path.$extension" "$hash  $name" -Encoding ascii
+              Write-Host "$algorithm  $name  $hash"
+            }
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Prepare release notes (CHANGELOG.md or tag message)
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', '' -replace '-native$', ''
+          $notes = ""
+
+          if (Test-Path "CHANGELOG.md") {
+            $capture = $false
+            $buffer = @()
+            $headingPattern = "(?<![0-9.])" + [regex]::Escape($version) + "(?![0-9.])"
+            foreach ($line in (Get-Content "CHANGELOG.md")) {
+              if ($line -match '^##\s+') {
+                if ($capture) { break }
+                if ($line -match $headingPattern) { $capture = $true }
+                continue
+              }
+              if ($capture) { $buffer += $line }
+            }
+            $notes = ($buffer -join "`n").Trim()
+            if ($notes) { Write-Host "Using the $version section from CHANGELOG.md." }
+          }
+
+          if (-not $notes) {
+            $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
+            if ($notes) { Write-Host "Using the annotated tag message." }
+          }
+
+          if (-not $notes) {
+            $notes = "AdiPlay-Native $env:TAG - native Windows build (Rust/egui, no WebView2)."
+          }
+
+          $portable = "AdiPlay-Native-Portable-$env:TAG.zip"
+          $sha256 = (Get-ChildItem dist -Filter "*.sha256" | Sort-Object Name |
+            ForEach-Object { Get-Content $_.FullName }) -join "`n"
+          $md5 = (Get-ChildItem dist -Filter "*.md5" | Sort-Object Name |
+            ForEach-Object { Get-Content $_.FullName }) -join "`n"
+
+          $body = @"
+          $notes
+
+          ## Downloads
+
+          - **AdiPlay-Native-Setup.exe** - installer (per-user, no admin rights needed).
+          - **$portable** - portable build, just unzip and run.
+          - **AdiPlay-Native.exe** - the standalone executable.
+
+          ## Checksums
+
+          SHA-256:
+
+          ``````
+          $sha256
+          ``````
+
+          MD5:
+
+          ``````
+          $md5
+          ``````
+          "@
+          Set-Content release-notes.md $body -Encoding utf8
+          Get-Content release-notes.md
+
+      - name: Upload build artifacts (backup copy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdiPlay-Native-${{ github.ref_name }}-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AdiPlay-Native ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-pre') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/AdiPlay-Native.exe
+            dist/AdiPlay-Native-Setup.exe
+            dist/AdiPlay-Native-Portable-*.zip
+            dist/*.sha256
+            dist/*.md5

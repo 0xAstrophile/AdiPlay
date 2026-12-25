@@ -1,0 +1,50 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Build outputs / release binaries (published via GitHub Releases, not git)
+*.exe
+*.dll
+*.zip
+*.msi
+*.pdb
+*.lib
+*.res
+AdiPlay-Native-Setup.exe
+
+# Local app data — never commit a real library, downloads, or backups
+store.json
+downloads/
+share/
+*.local.json
+
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+credentials*
+*secret*
+id_rsa*
+id_ed25519*
+
+# Logs & temp files
+*.log
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Screenshot scratch (curated copies live in docs/screenshots/)
+/shots/
