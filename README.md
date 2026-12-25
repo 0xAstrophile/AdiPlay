@@ -76,7 +76,10 @@ uploaded anywhere, and there is no account to create.
   songs, mood & genre browsing, and personalized mixes.
 - **Mix Personal, Daily Mix, and daylist** generated locally from your
   favorites, history, and listening statistics — no account required.
-- **Search** with filters (songs, albums, artists, playlists), typo
+  Clicking a mix opens its full track list first, with separate
+  Play/Shuffle buttons (the card's hover play button plays at once).
+- **Search** from the single top-bar box — results appear automatically
+  while typing, with filters (songs, albums, artists, playlists), typo
   tolerance, search history, and voice search on Windows.
 - **Charts**, plus full **artist, album, and playlist pages** you can save
   to your library.
@@ -126,6 +129,8 @@ uploaded anywhere, and there is no account to create.
 | ![Lyrics](docs/screenshots/lyrics.png) | ![Library](docs/screenshots/library.png) |
 | **Downloads** | **Settings** |
 | ![Downloads](docs/screenshots/downloads.png) | ![Settings](docs/screenshots/settings.png) |
+| **Mix track list** | |
+| ![Mix track list](docs/screenshots/mix-detail.png) | |
 
 <p align="center">
   <img src="docs/screenshots/sharecard.png" width="320" alt="Share card example"><br>

@@ -4,6 +4,22 @@ All notable changes to AdiPlay are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.1] - 2026-12-25
+
+### Fixed
+
+- **One search box** — the duplicated search field on the Search page is
+  gone. The single top-bar box ("Mau dengar apa?") is now a real input:
+  clicking it from Home, Charts, or anywhere opens Search focused, and
+  results appear automatically while typing (350 ms debounce, no Enter
+  or extra click needed). Voice search and a clear button live in the
+  same box.
+- **Mix cards open their track list first** — clicking Mix Personal,
+  Daily Mix, or daylist now opens a playlist page showing every track,
+  with separate Play/Shuffle buttons. The hover play button on the card
+  still starts playback immediately. The Mix page also gained a
+  "see all tracks" button for the full list.
+
 ## [3.2.0] - 2026-12-25
 
 ### Added

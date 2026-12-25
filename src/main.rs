@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use store::{SavedItem, Store, Track};
 
-const VERSION: &str = "v3.2.0-native";
+const VERSION: &str = "v3.2.1-native";
 const QUOTES: &[&str] = &[
     "“Sesungguhnya bersama kesulitan ada kemudahan.” — QS Asy-Syarh 94:6",
     "“Allah tidak membebani seseorang melainkan sesuai kesanggupannya.” — QS Al-Baqarah 2:286",
@@ -456,6 +456,8 @@ struct App {
     chip: usize,
     search_q: String,
     search_focus: bool,
+    search_dirty_at: Option<std::time::Instant>,
+    search_last_key: String,
     suggest: Vec<String>,
     search_res: Vec<(String, Vec<Track>)>,
     search_loading: bool,
@@ -792,7 +794,8 @@ impl App {
             page: Page::Home, back_stack: vec![], fwd_stack: vec![],
             np_tab: NpTab::Lagu, np_open: true, focus: false,
             home: vec![], home_loading: true, charts: vec![], charts_loading: false,
-            chip: 0, search_q: String::new(), search_focus: false, suggest: vec![],
+            chip: 0, search_q: String::new(), search_focus: false,
+            search_dirty_at: None, search_last_key: String::new(), suggest: vec![],
             search_res: vec![], search_loading: false,
             last_suggest: std::time::Instant::now(),
             current: None, queue: vec![], q_user: vec![], q_context: String::new(), qidx: 0,
@@ -901,6 +904,7 @@ impl App {
                 "eq" => { app.page = Page::Settings; }
                 "queue" => { app.page = Page::Queue; }
                 "mix" => { app.page = Page::Mix; }
+                "mixdetail" => { app.page = Page::Mix; }
                 "browse" => { app.page = Page::Browse; app.browse_loading = true; }
                 "artist" => { app.open_artist("Chrisye".into()); }
                 "share" => { app.page = Page::Home; }
@@ -999,6 +1003,18 @@ impl App {
                 self.store.normalize = true;
                 self.store.click_latency_ms = vec![820, 640, 510, 430, 390];
                 self.apply_player_settings();
+            }
+            "mixdetail" => {
+                let names = [("Kembang Kenangan", "Diana Sastra"), ("Sewu Kutho", "Didi Kempot"),
+                    ("Bento", "Iwan Fals"), ("Kala Cinta Menggoda", "Chrisye"),
+                    ("Negoro Angin", "Denny Caknan"), ("Teh Hijau", "Tulus"),
+                    ("Balonku", "Lagu Anak"), ("Jeger", "Diana Sastra")];
+                let tracks: Vec<Track> = names.iter().enumerate().map(|(i, (t, a))| Track {
+                    id: format!("demo-mix-{}", i), title: t.to_string(), artist: a.to_string(),
+                    thumb: "logo://mark".into(), dur: 214.0 + i as f64 * 17.0,
+                    file: String::new() }).collect();
+                self.open_mix_detail("Mix Personal",
+                    "Dari favorit & yang sering kamu putar", &tracks);
             }
             _ => {}
         }
@@ -1142,6 +1158,8 @@ impl App {
     fn do_search(&mut self) {
         let q = self.search_q.trim().to_string();
         if q.is_empty() { return; }
+        self.search_dirty_at = None;
+        self.search_last_key = format!("{}|{}", q, self.search_filter);
         self.search_loading = true;
         self.suggest.clear();
         self.suggest_items.clear();
@@ -1150,6 +1168,87 @@ impl App {
         let (q2, f) = (q.clone(), self.search_filter.clone());
         self.api(format!("/api/search?q={}&filter={}", enc(&q), enc(&self.search_filter)),
             move |v| Msg::Search(q2, f, v));
+    }
+
+    /// Mengetik di satu-satunya kotak cari (topbar): pindah ke menu Cari,
+    /// saran langsung, hasil otomatis setelah jeda singkat (debounce).
+    fn on_search_typed(&mut self) {
+        if self.page != Page::Search { self.go(Page::Search); }
+        self.last_suggest = std::time::Instant::now();
+        let q = self.search_q.trim().to_string();
+        if q.is_empty() {
+            self.search_dirty_at = None;
+            self.search_loading = false;
+            self.suggest.clear(); self.suggest_items.clear();
+            self.search_entities.clear(); self.search_res.clear();
+            self.search_top = None; self.search_corrected = None; self.search_did = None;
+            return;
+        }
+        self.search_dirty_at = Some(std::time::Instant::now());
+        if q.len() >= 2 {
+            self.api_quiet(format!("/api/suggest?q={}", enc(&q)), |v| {
+                let mut items: Vec<SuggestItem> = Vec::new();
+                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                    for it in arr {
+                        let text = it.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if text.is_empty() { continue; }
+                        let mut ent = entity_of(it);
+                        if ent.is_none() {
+                            if let Some(bid) = it.get("browseId").and_then(|x| x.as_str())
+                                .filter(|x| !x.is_empty()) {
+                                ent = Some(Entity {
+                                    kind: it.get("browseType").and_then(|x| x.as_str())
+                                        .unwrap_or("playlist").to_string(),
+                                    title: text.clone(), subtitle: String::new(),
+                                    thumb: String::new(), browse_id: bid.to_string(),
+                                    params: String::new(), track: None });
+                            } else if let Some(vid) = it.get("videoId").and_then(|x| x.as_str())
+                                .filter(|x| !x.is_empty()) {
+                                let t = Track { id: vid.to_string(), title: text.clone(),
+                                    artist: String::new(),
+                                    thumb: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
+                                    dur: 0.0, file: String::new() };
+                                ent = Some(Entity { kind: "song".into(), title: text.clone(),
+                                    subtitle: String::new(), thumb: t.thumb.clone(),
+                                    browse_id: String::new(), params: String::new(), track: Some(t) });
+                            }
+                        }
+                        items.push(SuggestItem { text, entity: ent });
+                    }
+                }
+                if items.is_empty() {
+                    if let Some(arr) = v.get("suggestions").and_then(|x| x.as_array()) {
+                        items = arr.iter().filter_map(|x| x.as_str())
+                            .map(|t| SuggestItem { text: t.to_string(), entity: None }).collect();
+                    }
+                }
+                Msg::Suggest(items)
+            });
+        } else { self.suggest.clear(); self.suggest_items.clear(); }
+    }
+    /// Debounce pencarian otomatis: jalan sendiri 350ms setelah berhenti
+    /// mengetik, tanpa Enter/klik. Dipanggil tiap frame dari update().
+    fn tick_search_debounce(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.search_dirty_at {
+            let key = format!("{}|{}", self.search_q.trim(), self.search_filter);
+            if key == self.search_last_key { self.search_dirty_at = None; return; }
+            let wait = std::time::Duration::from_millis(350);
+            if at.elapsed() >= wait { self.do_search(); }
+            else { ctx.request_repaint_after(wait - at.elapsed()); }
+        }
+    }
+    /// Klik kartu Mix membuka daftar lagunya dulu (halaman playlist);
+    /// lagu baru bunyi dari tombol play terpisah di halaman itu.
+    fn open_mix_detail(&mut self, title: &str, sub: &str, tracks: &[Track]) {
+        self.browse = Some(BrowsePage {
+            browse_id: format!("mix:{}", title), kind: "mix".into(),
+            title: title.to_string(), subtitle: sub.to_string(), desc: String::new(),
+            thumb: tracks.first().map(|t| t.thumb.clone()).unwrap_or_default(),
+            params: String::new(), tracks: tracks.to_vec(), sections: vec![],
+            saveable: false,
+        });
+        self.browse_loading = false;
+        self.go(Page::Browse);
     }
     fn toast(&mut self, s: impl Into<String>) {
         self.toast = s.into();
@@ -3220,7 +3319,7 @@ impl App {
         let col = if active { pal.text } else { pal.muted };
         icon(p, ic, Pos2::new(rect.left() + 24.0, rect.center().y), 24.0, col);
         draw_text(p, Pos2::new(rect.left() + 54.0, rect.center().y - 10.5), label, fid(15.5, 700), col);
-        if resp.clicked() { self.go(page); }
+        if resp.clicked() { self.go(page); if page == Page::Search { self.search_focus = true; } }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal) {
@@ -3409,23 +3508,71 @@ impl App {
             self.page = self.fwd_stack.pop().unwrap();
             self.back_stack.push(cur);
         }
-        // pill cari tengah max 420 h42 persis v2.9.9
-        let sw = 420.0f32.min((rect.width() - 220.0).max(160.0));
-        let search_r = Rect::from_center_size(Pos2::new(rect.center().x, cy), Vec2::new(sw, 42.0));
-        let resp = self.hit(ui, search_r, "tb-search".into());
-        let hov = self.anim(ui, "tb-search-hov".into(), if resp.hovered() { 1.0 } else { 0.0 }, 0.15);
+        // SATU-SATUNYA kotak cari (topbar, gaya Spotify): klik "Mau dengar
+        // apa?" dari halaman mana pun langsung ke menu Cari + fokus ketik,
+        // hasil muncul otomatis saat mengetik (debounce, tanpa Enter).
+        // lebar dibatasi agar tidak tertutup tombol kanan (refresh/aksen/
+        // tema/avatar) saat panel Sedang Diputar terbuka
+        let sw = 420.0f32.min((rect.width() - 254.0).max(160.0));
+        let search_r = Rect::from_min_size(
+            Pos2::new(rect.left() + 84.0, cy - 21.0), Vec2::new(sw, 42.0));
+        let hov = self.anim(ui, "tb-search-hov".into(),
+            if ui.rect_contains_pointer(search_r) { 1.0 } else { 0.0 }, 0.15);
         rrect(&p, search_r, 21.0, mix(Color32::from_rgb(0x24,0x24,0x24), pal.card2, hov));
-        if hov > 0.02 {
+        if hov > 0.02 || self.page == Page::Search {
             rrect_stroke(&p, search_r, 21.0, Stroke::new(1.0,
-                Color32::from_rgba_unmultiplied(255,255,255,(70.0*hov) as u8)));
+                Color32::from_rgba_unmultiplied(255,255,255,
+                    if self.page == Page::Search { 90 } else { (70.0*hov) as u8 })));
         }
         icon(&p, Ic::Search, Pos2::new(search_r.left() + 26.0, cy), 20.0,
-            if resp.hovered() { pal.text } else { pal.muted });
-        let label = if self.search_q.is_empty() { "Mau dengar apa?".to_string() } else { self.search_q.clone() };
-        draw_text(&p, Pos2::new(search_r.left() + 46.0, cy - 9.5),
-            &trunc(&p, &label, fid(14.0, 600), search_r.width() - 62.0), fid(14.0, 600),
-            if resp.hovered() { pal.text } else { pal.muted });
-        if resp.clicked() { self.go(Page::Search); self.search_focus = true; }
+            if hov > 0.5 { pal.text } else { pal.muted });
+        let has_q = !self.search_q.is_empty();
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(search_r.left() + 44.0, search_r.top() + 7.0),
+            Pos2::new(search_r.right() - if has_q { 78.0 } else { 48.0 }, search_r.bottom() - 7.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+        let resp = child.add(egui::TextEdit::singleline(&mut self.search_q)
+            .id(egui::Id::new("tb-search-input"))
+            .hint_text("Mau dengar apa?")
+            .font(fid(14.5, 600)).text_color(pal.text).frame(false));
+        if resp.has_focus() { self.text_typing = true; }
+        if self.search_focus { resp.request_focus(); self.search_focus = false; }
+        if (resp.clicked() || resp.gained_focus()) && self.page != Page::Search {
+            self.go(Page::Search);
+            resp.request_focus();
+        }
+        if resp.changed() { self.on_search_typed(); }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.do_search();
+        }
+        if has_q {
+            let x_c = Pos2::new(search_r.right() - 58.0, cy);
+            if self.icon_btn(ui, x_c, 13.0, Ic::X, pal.muted, None, "tb-search-clear".into()) {
+                self.search_q.clear();
+                self.on_search_typed();
+                self.search_focus = true;
+            }
+        }
+        // cari suara di kotak yang sama (nyata: System.Speech di Windows)
+        let mic_c = Pos2::new(search_r.right() - 24.0, cy);
+        let mic_col = if self.voice_listening { pal.accent } else { pal.muted };
+        if self.icon_btn(ui, mic_c, 15.0, Ic::Mic, mic_col, None, "voice-search".into())
+            && !self.voice_listening {
+            self.voice_listening = true;
+            self.voice_status = "Mendengarkan… ucapkan nama lagu/artis".into();
+            if self.page != Page::Search { self.go(Page::Search); }
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Voice(voice_recognize()));
+            });
+        }
+        if self.voice_listening {
+            let a = if self.reduced_motion { 0.6 }
+                else { 0.5 + 0.5 * (self.frame as f32 * 0.18).sin().abs() };
+            p.circle_stroke(mic_c, 19.0, Stroke::new(2.0,
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), (200.0 * a) as u8)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+        }
         // kanan persis v2.9.9: titik aksen, tema, avatar A
         let av = Pos2::new(rect.right() - 17.0, cy);
         let theme_c = Pos2::new(av.x - 47.0, cy);
@@ -3574,7 +3721,7 @@ impl App {
                 tracks: &[Track], pal: &Pal, salt: &str) {
         let p = ui.painter().clone();
         let resp = self.hit(ui, rect, format!("mix-{}", salt))
-            .on_hover_text(format!("Putar {}", title));
+            .on_hover_text(format!("Buka daftar lagu {}", title));
         let hov = self.anim(ui, format!("mixhov-{}", salt), if resp.hovered() { 1.0 } else { 0.0 }, 0.18);
         let lift = if self.reduced_motion { 0.0 } else { 4.0 * hov };
         let scale = self.press_scale(ui, &format!("mix-{}", salt), resp.is_pointer_button_down_on());
@@ -3603,13 +3750,26 @@ impl App {
         draw_text(&p, Pos2::new(r.left() + 14.0, r.bottom() - 24.0),
             &format!("{} lagu", tracks.len()), fid(12.0, 600),
             Color32::from_rgba_unmultiplied(255, 255, 255, 170));
-        if hov > 0.05 && !tracks.is_empty() {
-            let c = Pos2::new(r.right() - 30.0, r.bottom() - 30.0 + (1.0 - ease_out_back(hov)) * 14.0);
-            p.circle_filled(c, 22.0 * ease_out_back(hov), pal.accent);
-            if hov > 0.5 { icon(&p, Ic::Play, c, 21.0, Color32::BLACK); }
+        // tombol play terpisah di pojok kartu: ini yang langsung memutar;
+        // klik badan kartu membuka daftar lagunya dulu.
+        let mut play_clicked = false;
+        if !tracks.is_empty() {
+            let c = Pos2::new(r.right() - 30.0, r.bottom() - 30.0
+                + if hov > 0.05 { (1.0 - ease_out_back(hov)) * 14.0 } else { 0.0 });
+            let pr = Rect::from_center_size(c, Vec2::splat(48.0));
+            let presp = self.hit(ui, pr, format!("mix-card-play-{}", salt))
+                .on_hover_text(format!("Putar {}", title));
+            let show = hov.max(if presp.hovered() { 1.0 } else { 0.0 });
+            if show > 0.05 {
+                p.circle_filled(c, 22.0 * ease_out_back(show), pal.accent);
+                if show > 0.5 { icon(&p, Ic::Play, c, 21.0, Color32::BLACK); }
+            }
+            play_clicked = presp.clicked();
         }
-        if resp.clicked() && !tracks.is_empty() {
+        if play_clicked {
             self.play_at_ctx(tracks.to_vec(), 0, title);
+        } else if resp.clicked() {
+            self.open_mix_detail(title, sub, tracks);
         }
     }
     fn section_head(&self, ui: &mut egui::Ui, title: &str, sub: &str, pal: &Pal) {
@@ -3663,6 +3823,15 @@ impl App {
             }
             for t in tracks.iter().take(10) {
                 self.track_row(ui, t, tracks, None, &fmt_t(t.dur), pal, "mix-page");
+            }
+            if tracks.len() > 10 {
+                let (mr, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+                let see = Rect::from_min_size(Pos2::new(mr.left(), mr.top() + 4.0), Vec2::new(190.0, 36.0));
+                if self.pill(ui, see, &format!("Lihat semua {} lagu", tracks.len()),
+                    pal.card2, pal.text, fid(13.5, 700), format!("mix-see-{}", title)) {
+                    let (t2, s2, tr2) = (title.clone(), sub.clone(), tracks.clone());
+                    self.open_mix_detail(&t2, &s2, &tr2);
+                }
             }
         }
         ui.add_space(24.0);
@@ -3940,88 +4109,10 @@ impl App {
         let p = ui.painter().clone();
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
         draw_text(&p, Pos2::new(hr.left(), hr.top()), "Cari", fid(28.0, 900), pal.text);
-        ui.add_space(8.0);
-        // kotak cari besar + tombol suara
-        let (boxr, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
-        rrect(&p, boxr, 26.0, Color32::WHITE);
-        icon(&p, Ic::Search, Pos2::new(boxr.left() + 26.0, boxr.center().y), 22.0, Color32::BLACK);
-        let edit_rect = Rect::from_min_max(Pos2::new(boxr.left() + 48.0, boxr.top() + 8.0),
-            Pos2::new(boxr.right() - 64.0, boxr.bottom() - 8.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
-        let resp = child.add(egui::TextEdit::singleline(&mut self.search_q)
-            .hint_text("Mau dengar apa? Lagu, artis, atau album")
-            .font(fid(15.0, 600)).text_color(Color32::BLACK).frame(false));
-        if resp.has_focus() { self.text_typing = true; }
-        if self.search_focus { resp.request_focus(); self.search_focus = false; }
-        if resp.changed() {
-            self.last_suggest = std::time::Instant::now();
-            let q = self.search_q.trim().to_string();
-            if q.len() >= 2 {
-                self.api_quiet(format!("/api/suggest?q={}", enc(&q)), |v| {
-                    let mut items: Vec<SuggestItem> = Vec::new();
-                    if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
-                        for it in arr {
-                            let text = it.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            if text.is_empty() { continue; }
-                            // entitas/lagu langsung dari saran bila ada id-nya
-                            let mut ent = entity_of(it);
-                            if ent.is_none() {
-                                if let Some(bid) = it.get("browseId").and_then(|x| x.as_str())
-                                    .filter(|x| !x.is_empty()) {
-                                    ent = Some(Entity {
-                                        kind: it.get("browseType").and_then(|x| x.as_str())
-                                            .unwrap_or("playlist").to_string(),
-                                        title: text.clone(), subtitle: String::new(),
-                                        thumb: String::new(), browse_id: bid.to_string(),
-                                        params: String::new(), track: None });
-                                } else if let Some(vid) = it.get("videoId").and_then(|x| x.as_str())
-                                    .filter(|x| !x.is_empty()) {
-                                    let t = Track { id: vid.to_string(), title: text.clone(),
-                                        artist: String::new(),
-                                        thumb: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
-                                        dur: 0.0, file: String::new() };
-                                    ent = Some(Entity { kind: "song".into(), title: text.clone(),
-                                        subtitle: String::new(), thumb: t.thumb.clone(),
-                                        browse_id: String::new(), params: String::new(), track: Some(t) });
-                                }
-                            }
-                            items.push(SuggestItem { text, entity: ent });
-                        }
-                    }
-                    if items.is_empty() {
-                        if let Some(arr) = v.get("suggestions").and_then(|x| x.as_array()) {
-                            items = arr.iter().filter_map(|x| x.as_str())
-                                .map(|t| SuggestItem { text: t.to_string(), entity: None }).collect();
-                        }
-                    }
-                    Msg::Suggest(items)
-                });
-            } else { self.suggest.clear(); self.suggest_items.clear(); }
-        }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.do_search();
-        }
-        // tombol cari suara (nyata: System.Speech di Windows)
-        let mic_c = Pos2::new(boxr.right() - 28.0, boxr.center().y);
-        let mic_col = if self.voice_listening { pal.accent } else { Color32::BLACK };
-        if self.icon_btn(ui, mic_c, 19.0, Ic::Mic, mic_col, Some(Color32::from_rgb(0xe8,0xe8,0xe8)), "voice-search".into())
-            && !self.voice_listening {
-            self.voice_listening = true;
-            self.voice_status = "Mendengarkan… ucapkan nama lagu/artis".into();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Msg::Voice(voice_recognize()));
-            });
-        }
-        if self.voice_listening {
-            let a = if self.reduced_motion { 0.6 }
-                else { 0.5 + 0.5 * (self.frame as f32 * 0.18).sin().abs() };
-            p.circle_stroke(mic_c, 24.0, Stroke::new(2.0,
-                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), (200.0 * a) as u8)));
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
-        }
+        // tidak ada kotak cari kedua di sini: satu-satunya kotak cari ada
+        // di topbar ("Mau dengar apa?"), hasil muncul otomatis saat mengetik.
         if !self.voice_status.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             let (r, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
             draw_text(&p, Pos2::new(r.left() + 4.0, r.top()),
                 &trunc(&p, &self.voice_status.clone(), fid(13.0, 600), w - 8.0),
@@ -4071,7 +4162,7 @@ impl App {
             }
         }
         // saran (teks + entitas langsung)
-        if self.search_entities.is_empty() && !self.suggest_items.is_empty() {
+        if self.search_dirty_at.is_some() && !self.suggest_items.is_empty() {
             for (sugi, item) in self.suggest_items.clone().into_iter().enumerate() {
                 if let Some(e) = &item.entity {
                     if e.track.is_some() || !e.browse_id.is_empty() {
@@ -4181,9 +4272,9 @@ impl App {
                 ui.add_space(10.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 60.0), Sense::hover());
                 draw_text(&p, Pos2::new(r.left(), r.top()),
-                    "Ketik nama lagu atau artis, lalu tekan Enter.", fid(14.5, 400), pal.muted);
+                    "Ketik nama lagu atau artis di kotak cari di atas.", fid(14.5, 400), pal.muted);
                 draw_text(&p, Pos2::new(r.left(), r.top() + 24.0),
-                    "Contoh: Diana Sastra, Negoro Angin, lagu anak.", fid(14.5, 400), pal.muted);
+                    "Hasilnya muncul otomatis. Contoh: Diana Sastra, Negoro Angin.", fid(14.5, 400), pal.muted);
             }
         }
         ui.add_space(24.0);
@@ -5121,7 +5212,7 @@ impl App {
         };
         let kind_label = match bp.kind.as_str() {
             "album" => "Album", "artist" => "Artis", "playlist" => "Playlist",
-            "mood" => "Mood & genre", _ => "Jelajahi",
+            "mood" => "Mood & genre", "mix" => "Mix untukmu", _ => "Jelajahi",
         };
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 168.0), Sense::hover());
         let base = self.cover_avg.get(&bp.thumb).copied()
@@ -5215,7 +5306,8 @@ impl App {
             ui.add_space(16.0);
             let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
             draw_text(&p, Pos2::new(r.left(), r.top()),
-                "Isi halaman ini belum bisa dimuat. Coba kembali lalu buka lagi.",
+                if bp.kind == "mix" { "Putar beberapa lagu dulu, mix akan terbentuk dari seleramu." }
+                else { "Isi halaman ini belum bisa dimuat. Coba kembali lalu buka lagi." },
                 fid(14.0, 400), pal.muted);
         }
         ui.add_space(24.0);
@@ -7439,6 +7531,7 @@ impl eframe::App for App {
         ensure_icons(ctx);
         self.frame += 1;
         self.handle_msgs(ctx);
+        self.tick_search_debounce(ctx);
         self.maybe_prefetch_wide();
         // seret file/folder musik lokal ke jendela
         {
