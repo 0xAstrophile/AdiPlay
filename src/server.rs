@@ -4,7 +4,7 @@ use crate::{http, stream, yt};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-pub const VERSION: &str = "3.2.1-native";
+pub const VERSION: &str = "3.2.2-native";
 pub fn slog(msg: &str) { eprintln!("[adiplay-native] {}", msg); }
 fn show_error(msg: &str) { eprintln!("AdiPlay-Native gagal start: {}", msg); }
 

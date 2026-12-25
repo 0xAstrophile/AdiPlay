@@ -4,6 +4,32 @@ All notable changes to AdiPlay are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.2] - 2026-12-25
+
+### Added
+
+- **Profile name onboarding** — first launch asks what to call you, saves it
+  locally, uses its initial in the avatar, and lets you change it anytime
+  from Profile. No fixed profile name.
+- **Now Playing show button** — hiding the panel now leaves a clear
+  "Sedang Diputar" button to bring it back.
+
+### Fixed
+
+- **Light theme** rebuilt with clean Spotify-style light surfaces and
+  readable contrast across sidebar, top bar, hero, Now Playing, mini
+  player, menus, dialogs, and toasts.
+- **Accent themes** (green, gold, purple, blue) now apply consistently to
+  active navigation, buttons, progress, links/highlights, avatar, focus
+  rings, and panel controls; the top-bar accent menu is clickable above
+  page content.
+- **Updater checksum matching** — only the exact Setup asset checksum
+  (`AdiPlay-Native-Setup.exe.sha256` / `.md5`) is compared with the Setup
+  download. Portable/MSI/APK checksums are never mixed in.
+- **Update dialog notes** render as short clean Indonesian bullets instead
+  of raw Markdown.
+- Sidebar footer shortened to an elegant tagline.
+
 ## [3.2.1] - 2026-12-25
 
 ### Fixed

@@ -205,6 +205,8 @@ pub struct Store {
     #[serde(default = "def_vol")]
     pub volume: f32,
     #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
     pub accent: String,
     #[serde(default)]
     pub light: bool,
@@ -355,7 +357,7 @@ fn def_eq_preset() -> String { "Datar".into() }
 impl Default for Store {
     fn default() -> Self {
         Store { favorites: vec![], playlists: vec![], downloads: vec![], history: vec![],
-            autoplay: true, low_quality: false, volume: 1.0, accent: "green".into(),
+            autoplay: true, low_quality: false, volume: 1.0, profile_name: String::new(), accent: "green".into(),
             light: false, shuffle: false, repeat: 0, last_quote: -1,
             saved: vec![], playlist_ids: vec![], search_history: vec![],
             queue_state: None, stats: BTreeMap::new(), crossfade_secs: 5,

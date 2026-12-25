@@ -161,8 +161,11 @@ fn is_checksum_asset(name: &str, setup_name: Option<&str>) -> bool {
             }
         }
     }
-    // file checksum umum satu rilis
-    n.contains("sha256") || n.contains("md5") || n.contains("checksum")
+    // Hanya checksum aset Setup yang sama persis, atau file gabungan
+    // bernama umum. Checksum aset lain (Portable/MSI/APK) TIDAK boleh
+    // ikut dibandingkan ke Setup.
+    matches!(n.as_str(), "sha256sums" | "sha256sums.txt" | "md5sums" | "md5sums.txt"
+        | "checksums.txt" | "checksums.sha256" | "checksums.md5")
 }
 
 pub fn parse_release_json(v: &Value) -> Result<ReleaseInfo, String> {
@@ -325,7 +328,8 @@ fn is_hex_of(s: &str, len: usize) -> bool {
 /// "SHA256(nama)= <hex>", "nama: <hex>", atau file berisi satu hash saja.
 /// Bila banyak baris dan tidak ada yang menyebut nama file: None
 /// (ambigu — tidak menebak).
-fn parse_checksum_text(text: &str, filename: &str, algo: Algo) -> Option<String> {
+fn parse_checksum_text(text: &str, filename: &str, algo: Algo) -> Option<String> { parse_checksum_text_strict(text, filename, algo, false) }
+fn parse_checksum_text_strict(text: &str, filename: &str, algo: Algo, require_name: bool) -> Option<String> {
     let len = algo.hex_len();
     let mut all: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -346,6 +350,7 @@ fn parse_checksum_text(text: &str, filename: &str, algo: Algo) -> Option<String>
         }
         all.extend(hashes);
     }
+    if require_name { return None; }
     all.sort();
     all.dedup();
     if all.len() == 1 {
@@ -432,7 +437,8 @@ fn expected_checksums(
         };
         let mut found = false;
         for algo in algos {
-            if let Some(hex) = parse_checksum_text(&text, &setup.name, algo) {
+            let exact_asset = a.name.to_lowercase().starts_with(&setup.name.to_lowercase());
+            if let Some(hex) = parse_checksum_text_strict(&text, &setup.name, algo, !exact_asset) {
                 out.push((algo, hex, format!("{} ({})", algo.label(), a.name)));
                 found = true;
             }
@@ -720,6 +726,10 @@ mod tests {
                  "browser_download_url": "https://github.com/0xAstrophile/AdiPlay/releases/download/v3.1.4-native/AdiPlay-Native-Setup.exe.sha256"},
                 {"name": "AdiPlay-Native-Setup.exe.md5", "size": 50,
                  "browser_download_url": "https://github.com/0xAstrophile/AdiPlay/releases/download/v3.1.4-native/AdiPlay-Native-Setup.exe.md5"},
+                {"name": "AdiPlay-Native-Portable-v3.2.1.zip.md5", "size": 50,
+                 "browser_download_url": "https://github.com/0xAstrophile/AdiPlay/releases/download/v3.1.4-native/AdiPlay-Native-Portable-v3.2.1.zip.md5"},
+                {"name": "AdiPlay-Native.msi.sha256", "size": 90,
+                 "browser_download_url": "https://github.com/0xAstrophile/AdiPlay/releases/download/v3.1.4-native/AdiPlay-Native.msi.sha256"},
                 {"name": "Uninstall.exe", "size": 10,
                  "browser_download_url": "https://github.com/0xAstrophile/AdiPlay/releases/download/v3.1.4-native/Uninstall.exe"}
             ]

@@ -14,7 +14,7 @@ impl App {
             Some(t) => {
                 let c = |v: [u8; 3]| Color32::from_rgb(v[0], v[1], v[2]);
                 Pal { bg: c(t.bg), panel: c(t.panel), card: c(t.card), card2: c(t.card2),
-                      text: c(t.text), muted: c(t.muted), accent: c(t.accent), line: c(t.line) }
+                      text: c(t.text), muted: c(t.muted), accent: c(t.accent), line: c(t.line), light: t.text[0] < 128 }
             }
             None => Pal::new(self.store.light, &self.store.accent),
         }

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use store::{SavedItem, Store, Track};
 
-const VERSION: &str = "v3.2.1-native";
+const VERSION: &str = "v3.2.2-native";
 const QUOTES: &[&str] = &[
     "“Sesungguhnya bersama kesulitan ada kemudahan.” — QS Asy-Syarh 94:6",
     "“Allah tidak membebani seseorang melainkan sesuai kesanggupannya.” — QS Al-Baqarah 2:286",
@@ -406,7 +406,13 @@ struct CastStarted {
 
 struct Pal {
     bg: Color32, panel: Color32, card: Color32, card2: Color32,
-    text: Color32, muted: Color32, accent: Color32, line: Color32,
+    text: Color32, muted: Color32, accent: Color32, line: Color32, light: bool,
+}
+impl Pal {
+    fn fg(&self) -> Color32 { self.text }
+    fn fg_a(&self, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(self.text.r(), self.text.g(), self.text.b(), a) }
+    fn chip(&self) -> Color32 { if self.light { Color32::from_rgba_unmultiplied(0,0,0,18) } else { Color32::from_rgba_unmultiplied(255,255,255,36) } }
+    fn on_accent(&self) -> Color32 { Color32::BLACK }
 }
 fn accent_of(name: &str) -> Color32 {
     match name {
@@ -419,15 +425,15 @@ fn accent_of(name: &str) -> Color32 {
 impl Pal {
     fn new(light: bool, accent: &str) -> Pal {
         if light {
-            Pal { bg: Color32::from_rgb(0xeb, 0xeb, 0xeb), panel: Color32::WHITE,
-                card: Color32::from_rgb(0xf4, 0xf4, 0xf4), card2: Color32::from_rgb(0xec, 0xec, 0xec),
-                text: Color32::from_rgb(0x12, 0x12, 0x12), muted: Color32::from_rgb(0x5a, 0x5a, 0x5a),
-                accent: accent_of(accent), line: Color32::from_rgb(0xdc, 0xdc, 0xdc) }
+            Pal { bg: Color32::from_rgb(0xf2, 0xf2, 0xf2), panel: Color32::WHITE,
+                card: Color32::from_rgb(0xf7, 0xf7, 0xf7), card2: Color32::from_rgb(0xe9, 0xe9, 0xe9),
+                text: Color32::from_rgb(0x12, 0x12, 0x12), muted: Color32::from_rgb(0x5c, 0x5c, 0x5c),
+                accent: accent_of(accent), line: Color32::from_rgb(0xdd, 0xdd, 0xdd), light: true }
         } else {
             Pal { bg: Color32::BLACK, panel: Color32::from_rgb(0x12, 0x12, 0x12),
                 card: Color32::from_rgb(0x18, 0x18, 0x18), card2: Color32::from_rgb(0x28, 0x28, 0x28),
                 text: Color32::WHITE, muted: Color32::from_rgb(0xb3, 0xb3, 0xb3),
-                accent: accent_of(accent), line: Color32::from_rgb(0x2a, 0x2a, 0x2a) }
+                accent: accent_of(accent), line: Color32::from_rgb(0x2a, 0x2a, 0x2a), light: false }
         }
     }
 }
@@ -499,6 +505,8 @@ struct App {
     share_state: Option<ShareState>,
     pip_open: bool,
     accent_menu: bool,
+    profile_input: String,
+    profile_prompt: bool,
     reduced_motion: bool,
     sleep_input: String,
     backup_path: String,
@@ -766,6 +774,12 @@ impl App {
             Some((p.next()?.to_string(), p.next().unwrap_or("home").to_string(), 0))
         });
         let reduced_motion = reduced_motion_load();
+        if std::env::var("ADIPLAY_NATIVE_SHOT").is_ok() {
+            if let Ok(v) = std::env::var("ADIPLAY_SHOT_LIGHT") { store.light = v == "1"; }
+            if let Ok(v) = std::env::var("ADIPLAY_SHOT_ACCENT") { store.accent = v; store.theme_name.clear(); }
+            if let Ok(v) = std::env::var("ADIPLAY_SHOT_NAME") { store.profile_name = v; }
+            if std::env::var("ADIPLAY_SHOT_NP").ok().as_deref() == Some("0") { /* handled below */ }
+        }
         let data = store::data_dir();
         let sleep_input = if store.sleep_minutes > 0 { store.sleep_minutes.to_string() } else { String::new() };
         let sleep_min = store.sleep_minutes;
@@ -789,10 +803,12 @@ impl App {
         } else if secrets.lastfm_ready() {
             format!("Terhubung sebagai {} (sesi tersimpan di vault)", secrets.lastfm_user)
         } else { String::new() };
+        let profile_input0 = store.profile_name.clone();
+        let profile_prompt0 = store.profile_name.trim().is_empty();
         let mut app = App {
             port, store, player: progressive::ProgPlayer::new(), tx, rx,
             page: Page::Home, back_stack: vec![], fwd_stack: vec![],
-            np_tab: NpTab::Lagu, np_open: true, focus: false,
+            np_tab: NpTab::Lagu, np_open: std::env::var("ADIPLAY_SHOT_NP").ok().as_deref() != Some("0"), focus: false,
             home: vec![], home_loading: true, charts: vec![], charts_loading: false,
             chip: 0, search_q: String::new(), search_focus: false,
             search_dirty_at: None, search_last_key: String::new(), suggest: vec![],
@@ -809,7 +825,7 @@ impl App {
             browse: None, browse_loading: false,
             lib_q: String::new(), playlist_rename: String::new(), playlist_rename_for: None,
             lyrics_source: String::new(), lyrics_for: String::new(),
-            thumb_bytes: HashMap::new(), share_state: None, pip_open: false, accent_menu: false,
+            thumb_bytes: HashMap::new(), share_state: None, pip_open: false, accent_menu: false, profile_input: profile_input0, profile_prompt: profile_prompt0,
             reduced_motion, sleep_input,
             backup_path: data.join(migrate::backup_filename()).to_string_lossy().to_string(),
             import_path: data.join(migrate::backup_filename()).to_string_lossy().to_string(),
@@ -1937,7 +1953,7 @@ fn grad_v(p: &egui::Painter, r: Rect, rad: f32, top: Color32, bot: Color32) {
 }
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 fn darken(c: Color32, t: f32) -> Color32 { mix(c, Color32::BLACK, t) }
 
@@ -2866,6 +2882,7 @@ impl App {
 
     /// Latar cover blur semu (lapisan offset alpha rendah) seperti blur(56px) v2.9.9.
     fn cover_blur_bg(&mut self, ui: &egui::Ui, rect: Rect, rad: f32, alpha: u8) {
+        if self.current_pal().light { return; }
         let Some(cur) = self.current.clone() else { return; };
         if cur.thumb.is_empty() { return; }
         self.ensure_thumb(&cur.thumb);
@@ -2880,7 +2897,7 @@ impl App {
                          (-12.0,-12.0),(12.0,12.0),(-12.0,12.0),(12.0,-12.0)] {
             clip.image(tex.id(), big.translate(Vec2::new(dx, dy)),
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0,1.0)),
-                Color32::from_white_alpha((alpha / 2).max(1)));
+                Color32::from_white_alpha(if self.current_pal().light { (alpha / 6).max(1) } else { (alpha / 2).max(1) }));
         }
         let _ = rad;
     }
@@ -2905,7 +2922,7 @@ impl App {
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("adiplay-focus"));
             let fp = ui.ctx().layer_painter(layer);
             fp.rect_stroke(rect.shrink(1.0), egui::CornerRadius::same(8),
-                Stroke::new(2.0, Color32::from_rgb(0x1e, 0xd7, 0x60)), egui::StrokeKind::Inside);
+                Stroke::new(2.0, self.current_pal().accent), egui::StrokeKind::Inside);
         }
         if label.is_empty() { resp } else { resp.on_hover_text(label) }
     }
@@ -2930,10 +2947,10 @@ impl App {
             let b = mix(b, Color32::WHITE, 0.12 * hov);
             p.circle_filled(c, r * press * (1.0 + 0.05 * hov), b);
         }
-        let col = if resp.hovered() && bg.is_none() { Color32::WHITE } else { col };
+        let col = if resp.hovered() && bg.is_none() { self.current_pal().text } else { col };
         icon(p, ic, c, r * 1.15 * press * pop * (1.0 + 0.06 * hov), col);
         if resp.has_focus() {
-            p.circle_stroke(c, r + 2.0, Stroke::new(2.0, Color32::from_rgb(0x1e, 0xd7, 0x60)));
+            p.circle_stroke(c, r + 2.0, Stroke::new(2.0, self.current_pal().accent));
         }
         resp.clicked()
     }
@@ -3284,6 +3301,37 @@ fn hover_label(id: &str) -> String {
     String::new()
 }
 
+fn profile_initial(name: &str) -> String {
+    name.trim().chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into())
+}
+fn clean_release_notes(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in md.lines() {
+        let mut l = raw.trim().to_string();
+        if l.is_empty() || l.starts_with("![") || l.starts_with('|') || l.starts_with("---") { continue; }
+        if l.starts_with('#') {
+            l = l.trim_start_matches('#').trim().to_string();
+            if l.to_lowercase().contains("adiplay") && out.is_empty() { continue; }
+        }
+        l = l.trim_start_matches(['-', '*', ' ']).trim().to_string();
+        l = l.replace("**", "").replace('`', "");
+        // buang link markdown, sisakan teksnya
+        while let Some(a) = l.find('[') {
+            if let Some(b) = l[a..].find("](") {
+                if let Some(c) = l[a+b..].find(')') {
+                    let text = l[a+1..a+b].to_string();
+                    l = format!("{}{}{}", &l[..a], text, &l[a+b+c+1..]);
+                    continue;
+                }
+            }
+            break;
+        }
+        if l.starts_with("http") || l.len() < 3 { continue; }
+        if !out.contains(&l) { out.push(format!("• {}", l)); }
+        if out.len() >= 8 { break; }
+    }
+    if out.is_empty() { "Perbaikan dan peningkatan untuk AdiPlay.".into() } else { out.join("\n") }
+}
 fn parse_lrc(s: &str) -> Vec<(f64, String)> {
     let mut out = Vec::new();
     for line in s.lines() {
@@ -3314,7 +3362,7 @@ impl App {
             grad(p, rect, 6.0, mix(pal.accent, pal.panel, 0.78), mix(pal.accent, pal.panel, 0.92));
             rrect_stroke(p, rect, 6.0, Stroke::new(1.0, mix(pal.accent, pal.panel, 0.75)));
         } else if resp.hovered() {
-            rrect(p, rect, 6.0, Color32::from_rgba_unmultiplied(255,255,255,20));
+            rrect(p, rect, 6.0, pal.card2);
         }
         let col = if active { pal.text } else { pal.muted };
         icon(p, ic, Pos2::new(rect.left() + 24.0, rect.center().y), 24.0, col);
@@ -3330,7 +3378,7 @@ impl App {
         let nav_h = 218.0;
         let nav = Rect::from_min_size(rect.min, Vec2::new(w, nav_h));
         rrect(&p, nav, 12.0, pal.panel);
-        rrect_stroke(&p, nav, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect_stroke(&p, nav, 12.0, Stroke::new(1.0, pal.line));
         // logo
         let logo_rect = Rect::from_min_size(Pos2::new(x + 24.0, rect.top() + 20.0), Vec2::splat(40.0));
         self.ensure_thumb("logo://mark");
@@ -3353,7 +3401,7 @@ impl App {
         let q_h = ((rect.height() - nav_h - 16.0) * 0.46).max(150.0);
         let qbox = Rect::from_min_size(Pos2::new(x, q_top), Vec2::new(w, q_h));
         rrect(&p, qbox, 12.0, pal.panel);
-        rrect_stroke(&p, qbox, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect_stroke(&p, qbox, 12.0, Stroke::new(1.0, pal.line));
         icon(&p, Ic::Queue, Pos2::new(x + 32.0, q_top + 26.0), 24.0, pal.muted);
         draw_text(&p, Pos2::new(x + 58.0, q_top + 16.0), "Antrean", fid(15.5, 700), pal.muted);
         if self.hit(ui, Rect::from_min_size(Pos2::new(x + 8.0, q_top + 6.0), Vec2::new(150.0, 36.0)),
@@ -3412,7 +3460,7 @@ impl App {
         let l_top = qbox.bottom() + 8.0;
         let lbox = Rect::from_min_max(Pos2::new(x, l_top), rect.max);
         rrect(&p, lbox, 12.0, pal.panel);
-        rrect_stroke(&p, lbox, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+        rrect_stroke(&p, lbox, 12.0, Stroke::new(1.0, pal.line));
         icon(&p, Ic::Library, Pos2::new(x + 32.0, l_top + 26.0), 24.0, pal.muted);
         draw_text(&p, Pos2::new(x + 58.0, l_top + 16.0), "Koleksi Kamu", fid(15.5, 700), pal.muted);
         if self.hit(ui, Rect::from_min_size(Pos2::new(x + 8.0, l_top + 6.0), Vec2::new(170.0, 36.0)),
@@ -3485,7 +3533,7 @@ impl App {
             ly += 62.0;
         }
         draw_text(&p, Pos2::new(x + 20.0, lbox.bottom() - 26.0),
-            &format!("AdiPlay {} · tanpa iklan, tanpa login", VERSION), fid(11.5, 400), pal.muted);
+            "Musikmu, tanpa jeda.", fid(11.5, 600), pal.muted);
     }
 
     fn topbar(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal, ctx: &egui::Context) {
@@ -3495,7 +3543,7 @@ impl App {
         let fwd_en = !self.fwd_stack.is_empty();
         if self.icon_btn(ui, Pos2::new(rect.left() + 16.0, cy), 16.0, Ic::ChevL,
             if back_en { pal.text } else { pal.muted },
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 140)), "tb-back".into()) && back_en {
+            Some(pal.card2), "tb-back".into()) && back_en {
             let cur = self.page;
             self.page = self.back_stack.pop().unwrap();
             self.fwd_stack.push(cur);
@@ -3503,7 +3551,7 @@ impl App {
         }
         if self.icon_btn(ui, Pos2::new(rect.left() + 56.0, cy), 16.0, Ic::ChevR,
             if fwd_en { pal.text } else { pal.muted },
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 140)), "tb-fwd".into()) && fwd_en {
+            Some(pal.card2), "tb-fwd".into()) && fwd_en {
             let cur = self.page;
             self.page = self.fwd_stack.pop().unwrap();
             self.back_stack.push(cur);
@@ -3518,11 +3566,10 @@ impl App {
             Pos2::new(rect.left() + 84.0, cy - 21.0), Vec2::new(sw, 42.0));
         let hov = self.anim(ui, "tb-search-hov".into(),
             if ui.rect_contains_pointer(search_r) { 1.0 } else { 0.0 }, 0.15);
-        rrect(&p, search_r, 21.0, mix(Color32::from_rgb(0x24,0x24,0x24), pal.card2, hov));
+        rrect(&p, search_r, 21.0, mix(pal.card, pal.card2, hov));
         if hov > 0.02 || self.page == Page::Search {
             rrect_stroke(&p, search_r, 21.0, Stroke::new(1.0,
-                Color32::from_rgba_unmultiplied(255,255,255,
-                    if self.page == Page::Search { 90 } else { (70.0*hov) as u8 })));
+                pal.fg_a(if self.page == Page::Search { 90 } else { (70.0*hov) as u8 })));
         }
         icon(&p, Ic::Search, Pos2::new(search_r.left() + 26.0, cy), 20.0,
             if hov > 0.5 { pal.text } else { pal.muted });
@@ -3579,24 +3626,24 @@ impl App {
         let accent_c = Pos2::new(theme_c.x - 40.0, cy);
         let refresh_c = Pos2::new(accent_c.x - 40.0, cy);
         if self.icon_btn(ui, refresh_c, 16.0, Ic::Repeat, pal.text,
-            Some(Color32::from_rgba_unmultiplied(0,0,0,140)), "tb-refresh".into()) {
+            Some(pal.card2), "tb-refresh".into()) {
             self.charts.clear(); self.charts_loading = false;
             self.fetch_home();
             if self.page == Page::Charts { self.load_charts(); }
             self.toast("Dimuat ulang");
         }
         let resp = self.hit(ui, Rect::from_center_size(accent_c, Vec2::splat(32.0)), "tb-accent".into());
-        p.circle_filled(accent_c, 16.0, Color32::from_rgba_unmultiplied(0,0,0,140));
+        p.circle_filled(accent_c, 16.0, pal.card2);
         p.circle_filled(accent_c, 8.0, pal.accent);
-        p.circle_stroke(accent_c, 9.0, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255,255,255,64)));
+        p.circle_stroke(accent_c, 9.0, Stroke::new(2.0, pal.line));
         if resp.clicked() { self.accent_menu = !self.accent_menu; }
         if self.accent_menu {
             let menu = Rect::from_min_size(Pos2::new(accent_c.x - 118.0, rect.bottom() + 8.0),
                 Vec2::new(168.0, 188.0));
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("accent-menu"));
             let mp = ui.ctx().layer_painter(layer);
-            rrect(&mp, menu, 10.0, Color32::from_rgb(0x28,0x28,0x28));
-            rrect_stroke(&mp, menu, 10.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,52)));
+            rrect(&mp, menu, 10.0, pal.panel);
+            rrect_stroke(&mp, menu, 10.0, Stroke::new(1.0, pal.line));
             draw_text(&mp, Pos2::new(menu.left() + 14.0, menu.top() + 12.0),
                 "Tema warna", fid(12.5, 700), pal.muted);
             let opts = [("green","Hijau",Color32::from_rgb(0x1e,0xd7,0x60)),
@@ -3611,9 +3658,10 @@ impl App {
             for (i,(key,label,col)) in opts.iter().enumerate() {
                 let r = Rect::from_min_size(Pos2::new(menu.left() + 8.0,
                     menu.top() + 40.0 + i as f32 * 36.0), Vec2::new(menu.width() - 16.0, 34.0));
-                let rresp = self.hit(ui, r, format!("accent-opt-{}", key));
+                let mut layer_ui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
+                let rresp = self.hit(&layer_ui, r, format!("accent-opt-{}", key));
                 if rresp.hovered() || self.store.accent == *key {
-                    rrect(&mp, r, 7.0, Color32::from_rgba_unmultiplied(255,255,255,24));
+                    rrect(&mp, r, 7.0, pal.card2);
                 }
                 mp.circle_filled(Pos2::new(r.left() + 18.0, r.center().y), 8.0, *col);
                 draw_text(&mp, Pos2::new(r.left() + 36.0, r.center().y - 9.0),
@@ -3627,17 +3675,16 @@ impl App {
             }
         }
         if self.icon_btn(ui, theme_c, 16.0, if self.store.light { Ic::Moon } else { Ic::Sun },
-            pal.text, Some(Color32::from_rgba_unmultiplied(0,0,0,140)), "tb-theme".into()) {
+            pal.text, Some(pal.card2), "tb-theme".into()) {
             self.store.light = !self.store.light;
             self.clear_custom_theme();
             self.store.save();
             self.toast(if self.store.light { "Tema terang" } else { "Tema gelap" });
         }
         let resp = self.hit(ui, Rect::from_center_size(av, Vec2::splat(34.0)), "tb-avatar".into());
-        p.circle_filled(av, 17.0, Color32::from_rgb(0x1d,0xb9,0x54));
-        p.circle_filled(Pos2::new(av.x + 5.0, av.y + 6.0), 12.0,
-            Color32::from_rgba_unmultiplied(0x14,0x53,0x2d,120));
-        draw_text(&p, Pos2::new(av.x - 6.0, av.y - 10.0), "A", fid(15.0, 800), Color32::BLACK);
+        p.circle_filled(av, 17.0, pal.accent);
+        let ini = profile_initial(&self.store.profile_name);
+        draw_text(&p, Pos2::new(av.x - text_w(&p, &ini, fid(15.0, 800)) / 2.0, av.y - 10.0), &ini, fid(15.0, 800), Color32::BLACK);
         if resp.clicked() { self.go(Page::Profile); }
         let _ = ctx;
     }
@@ -3844,10 +3891,10 @@ impl App {
         let hero_h = 26.0 + 17.0 + 4.0 + 40.0 + 8.0 + qlines0.len() as f32 * 23.0 + 22.0;
         let (hero, _) = ui.allocate_exact_size(Vec2::new(w, hero_h), Sense::hover());
         let base = self.cover_base();
-        grad_v(&p, hero, 12.0, mix(darken(base, 0.05), pal.panel, 0.22), pal.panel);
+        grad_v(&p, hero, 12.0, if pal.light { mix(base, pal.panel, 0.96) } else { mix(darken(base, 0.05), pal.panel, 0.22) }, pal.panel);
         self.cover_blur_bg(ui, hero, 12.0, 110);
-        grad_v(&p, hero, 12.0, Color32::from_rgba_unmultiplied(18,18,18,34),
-            Color32::from_rgba_unmultiplied(18,18,18,150));
+        if pal.light { grad_v(&p, hero, 12.0, Color32::from_rgba_unmultiplied(255,255,255,235), Color32::from_rgba_unmultiplied(255,255,255,250)); }
+        else { grad_v(&p, hero, 12.0, Color32::from_rgba_unmultiplied(18,18,18,34), Color32::from_rgba_unmultiplied(18,18,18,150)); }
         let now = chrono::Local::now();
         let days = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
         let months = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
@@ -3862,7 +3909,7 @@ impl App {
         };
         draw_text(&p, Pos2::new(hero.left() + 24.0, hero.top() + 26.0), &date, fid(13.0, 600),
             pal.muted);
-        draw_text(&p, Pos2::new(hero.left() + 24.0, hero.top() + 47.0), greet, fid(34.0, 800), Color32::WHITE);
+        draw_text(&p, Pos2::new(hero.left() + 24.0, hero.top() + 47.0), greet, fid(34.0, 800), pal.text);
         for (i, l) in qlines0.iter().enumerate() {
             draw_text(&p, Pos2::new(hero.left() + 24.0, hero.top() + 95.0 + i as f32 * 23.0),
                 l, fid(16.0, 600), pal.muted);
@@ -3877,8 +3924,8 @@ impl App {
             let r = Rect::from_min_size(Pos2::new(cx, chip_row.top()), Vec2::new(cw, 32.0));
             let active = self.chip == i;
             if self.pill(ui, r, c,
-                if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(255,255,255,36) },
-                if active { Color32::BLACK } else { pal.text },
+                if active { pal.text } else { pal.card2 },
+                if active { pal.panel } else { pal.text },
                 fid(13.0, 600), format!("chip-{}", i)) {
                 self.chip = i;
             }
@@ -3929,7 +3976,7 @@ impl App {
                     Pos2::new(grid_rect.left() + col * (cw + gap), grid_rect.top() + row * (56.0 + gap)),
                     Vec2::new(cw, 56.0));
                 let resp = self.hit(ui, r, format!("grid-{}-{}", i, t.id));
-                let bg = if resp.hovered() { Color32::from_rgb(0x3a,0x3a,0x3a) } else { Color32::from_rgb(0x2a,0x2a,0x2a) };
+                let bg = if resp.hovered() { pal.card2 } else { pal.card };
                 rrect(&p, r, 6.0, bg);
                 let cov = Rect::from_min_size(r.min, Vec2::splat(56.0));
                 self.cover(ui, cov, t, pal);
@@ -4131,7 +4178,7 @@ impl App {
             let active = self.search_filter == key;
             if self.pill(ui, r, label,
                 if active { Color32::WHITE } else { pal.card2 },
-                if active { Color32::BLACK } else { pal.text },
+                if active { pal.panel } else { pal.text },
                 fid(13.5, 700), format!("chip-search-{}", key)) {
                 self.search_filter = key.to_string();
                 if !self.search_q.trim().is_empty() { self.do_search(); }
@@ -4565,7 +4612,7 @@ impl App {
             let r = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cw, 34.0));
             let active = self.lib_tab == i;
             if self.pill(ui, r, l, if active { Color32::WHITE } else { pal.card2 },
-                if active { Color32::BLACK } else { pal.text }, fid(14.0, 700),
+                if active { pal.panel } else { pal.text }, fid(14.0, 700),
                 format!("lib-tab-{}", i)) { self.lib_tab = i; }
             cx += cw + 8.0;
         }
@@ -4617,7 +4664,7 @@ impl App {
                 let r = Rect::from_min_size(Pos2::new(fx, fr.top()), Vec2::new(cw, 34.0));
                 let active = self.store.lib_filter == key;
                 if self.pill(ui, r, label, if active { Color32::WHITE } else { pal.card2 },
-                    if active { Color32::BLACK } else { pal.text }, fid(13.5, 700),
+                    if active { pal.panel } else { pal.text }, fid(13.5, 700),
                     format!("lib-filter-{}", key)) {
                     self.store.set_lib_filter(key);
                     self.store.save();
@@ -5096,7 +5143,7 @@ impl App {
             icon(&p, Ic::Note, cov.center(), 36.0, pal.muted);
         }
         draw_text(&p, Pos2::new(hr.left() + 118.0, hr.top() + 26.0), "Playlist", fid(13.0, 700),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+            pal.muted);
         draw_text(&p, Pos2::new(hr.left() + 118.0, hr.top() + 46.0),
             &trunc(&p, &pl.name, fid(30.0, 900), w - 260.0), fid(30.0, 900), Color32::WHITE);
         draw_text(&p, Pos2::new(hr.left() + 118.0, hr.top() + 88.0),
@@ -5356,7 +5403,7 @@ impl App {
                 let active = self.stats_period == i;
                 if self.pill(ui, br, label,
                     if active { Color32::WHITE } else { pal.card2 },
-                    if active { Color32::BLACK } else { pal.text },
+                    if active { pal.panel } else { pal.text },
                     fid(13.5, 700), format!("stats-period-{}", i)) {
                     self.stats_period = i;
                 }
@@ -5611,7 +5658,7 @@ impl App {
         let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
         draw_text(&p, Pos2::new(hr.left(), hr.top()), "Pengaturan", fid(28.0, 900), pal.text);
         draw_text(&p, Pos2::new(hr.left(), hr.top() + 36.0),
-            &format!("AdiPlay {} • tanpa iklan, tanpa login", VERSION), fid(13.0, 400), pal.muted);
+            &format!("AdiPlay {} · Musikmu, tanpa jeda.", VERSION), fid(13.0, 400), pal.muted);
         ui.add_space(6.0);
         if !self.shot_integrations.is_empty() {
             match self.shot_integrations.as_str() {
@@ -5626,6 +5673,16 @@ impl App {
             return;
         }
 
+        self.settings_section(ui, "Profil", pal);
+        {
+            let mut name = self.profile_input.clone();
+            if self.input_row(ui, &mut name, "Nama profil kamu", "Simpan nama", pal, "set-profile-name") {
+                self.profile_input = name;
+                self.save_profile_name();
+            } else {
+                self.profile_input = name;
+            }
+        }
         self.settings_section(ui, "Pemutaran", pal);
         if let Some(v) = self.toggle_row(ui, "Kualitas audio",
             "Tinggi untuk suara terbaik, Hemat untuk kuota irit (ganti mulus saat bunyi)",
@@ -5768,7 +5825,7 @@ impl App {
                 let active = self.store.eq_preset == preset.name;
                 if self.pill(ui, br, preset.name,
                     if active { pal.accent } else { pal.card2 },
-                    if active { Color32::BLACK } else { pal.text },
+                    if active { pal.panel } else { pal.text },
                     fid(13.0, 700), format!("eq-preset-{}", preset.name)) {
                     self.store.eq_preset = preset.name.to_string();
                     self.store.eq_gains = preset.gains;
@@ -6161,13 +6218,14 @@ impl App {
         grad(&p, hr, 8.0, darken(pal.accent, 0.55), pal.panel);
         let av = Pos2::new(hr.left() + 70.0, hr.center().y);
         p.circle_filled(av, 46.0, pal.accent);
-        draw_text(&p, Pos2::new(av.x - 15.0, av.y - 24.0), "A", fid(40.0, 900), Color32::BLACK);
+        let ini = profile_initial(&self.store.profile_name);
+        draw_text(&p, Pos2::new(av.x - text_w(&p, &ini, fid(40.0, 900)) / 2.0, av.y - 24.0), &ini, fid(40.0, 900), Color32::BLACK);
         draw_text(&p, Pos2::new(hr.left() + 138.0, hr.top() + 34.0), "Profil", fid(13.0, 700),
             Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-        draw_text(&p, Pos2::new(hr.left() + 138.0, hr.top() + 54.0), "Adi", fid(34.0, 900), Color32::WHITE);
+        draw_text(&p, Pos2::new(hr.left() + 138.0, hr.top() + 54.0), &self.store.profile_name.clone(), fid(34.0, 900), pal.text);
         draw_text(&p, Pos2::new(hr.left() + 138.0, hr.top() + 102.0),
             &format!("{}× diputar • {} menit mendengar", fmt_num(prof.total_plays), fmt_num(prof.total_minutes)),
-            fid(13.5, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            fid(13.5, 600), pal.muted);
         ui.add_space(16.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
         draw_text(&p, Pos2::new(r.left(), r.top()),
@@ -6179,6 +6237,20 @@ impl App {
             let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
             draw_text(&p, Pos2::new(r.left(), r.top()),
                 &format!("Artis teratas: {} ({}×)", artist, n), fid(13.5, 400), pal.muted);
+        }
+        ui.add_space(14.0);
+        let (er, _) = ui.allocate_exact_size(Vec2::new(w.min(560.0), 54.0), Sense::hover());
+        draw_text(&p, Pos2::new(er.left(), er.top()), "Nama profil", fid(13.0, 700), pal.muted);
+        let input_r = Rect::from_min_size(Pos2::new(er.left(), er.top() + 22.0), Vec2::new((er.width() - 116.0).max(180.0), 42.0));
+        rrect(&p, input_r, 10.0, pal.card2);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(input_r.shrink2(Vec2::new(14.0, 8.0))));
+        let resp = child.add(egui::TextEdit::singleline(&mut self.profile_input)
+            .id(egui::Id::new("profile-name-edit")).hint_text("Nama kamu")
+            .font(fid(15.0, 700)).text_color(pal.text).frame(false));
+        if resp.has_focus() { self.text_typing = true; }
+        let br = Rect::from_min_size(Pos2::new(input_r.right() + 10.0, input_r.top()), Vec2::new(106.0, 42.0));
+        if self.pill(ui, br, "Simpan", pal.accent, Color32::BLACK, fid(14.0, 800), "profile-edit-save".into()) {
+            self.save_profile_name();
         }
         ui.add_space(14.0);
         let (row, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
@@ -6204,7 +6276,7 @@ impl App {
         rrect(p, bar, 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70));
         let fill_w = bar.width() * val.clamp(0.0, 1.0);
         rrect(p, Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height())), 3.0,
-            if resp.hovered() || resp.dragged() { pal.accent } else { Color32::WHITE });
+            if resp.hovered() || resp.dragged() { pal.accent } else { pal.fg() });
         p.circle_filled(Pos2::new(bar.left() + fill_w, bar.center().y),
             if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 }, Color32::WHITE);
         if resp.clicked() || resp.dragged() {
@@ -6243,7 +6315,7 @@ impl App {
         let fw = rect.width() * frac.clamp(0.0, 1.0);
         if fw > 2.0 {
             rrect(&p, Rect::from_min_size(bar.min, Vec2::new(fw, h)),
-                h / 2.0, mix(Color32::WHITE, pal.accent, hov));
+                h / 2.0, mix(pal.fg(), pal.accent, hov));
         }
         if hov > 0.05 {
             p.circle_filled(Pos2::new(rect.left() + fw, rect.center().y),
@@ -6269,26 +6341,26 @@ impl App {
     fn np_panel(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal, ctx: &egui::Context) {
         let p = ui.painter().clone();
         let base = self.cover_base();
-        grad_v(&p, rect, 12.0, mix(darken(base, 0.08), pal.panel, 0.30), pal.panel);
+        grad_v(&p, rect, 12.0, if pal.light { mix(base, pal.panel, 0.97) } else { mix(darken(base, 0.08), pal.panel, 0.30) }, pal.panel);
         self.cover_blur_bg(ui, rect, 12.0, 105);
-        grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(18,18,18,52),
-            Color32::from_rgba_unmultiplied(18,18,18,205));
+        if pal.light { grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(255,255,255,238), Color32::from_rgba_unmultiplied(255,255,255,252)); }
+        else { grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(18,18,18,52), Color32::from_rgba_unmultiplied(18,18,18,205)); }
         let x = rect.left() + 14.0;
         let w = rect.width() - 28.0;
         let mut y = rect.top() + 10.0;
         // header
-        if self.icon_btn(ui, Pos2::new(x + 18.0, y + 18.0), 18.0, Ic::ChevD, Color32::WHITE,
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 90)), "np-close".into()) {
+        if self.icon_btn(ui, Pos2::new(x + 18.0, y + 18.0), 18.0, Ic::ChevD, pal.fg(),
+            Some(pal.chip()), "np-close".into()) {
             self.np_open = false;
             self.focus = false;
         }
         draw_text(&p, Pos2::new(x + 52.0, y + 12.0), "S E D A N G   D I P U T A R", fid(10.0, 700),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+            pal.fg_a(190));
         let mut rx = rect.right() - 14.0 - 18.0;
         // sleep timer
-        let sleep_col = if self.sleep_min > 0 { pal.accent } else { Color32::WHITE };
+        let sleep_col = if self.sleep_min > 0 { pal.accent } else { pal.fg() };
         if self.icon_btn(ui, Pos2::new(rx, y + 18.0), 18.0, Ic::Clock, sleep_col,
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 90)), "np-sleep".into()) {
+            Some(pal.chip()), "np-sleep".into()) {
             self.sleep_min = match self.sleep_min { 0 => 15, 15 => 30, 30 => 45, 45 => 60, _ => 0 };
             self.store.set_sleep_minutes(self.sleep_min);
             self.store.save();
@@ -6302,14 +6374,14 @@ impl App {
         }
         rx -= 46.0;
         if self.icon_btn(ui, Pos2::new(rx, y + 18.0), 18.0, Ic::Pip,
-            if self.pip_open { pal.accent } else { Color32::WHITE },
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 90)), "np-pip".into()) {
+            if self.pip_open { pal.accent } else { pal.fg() },
+            Some(pal.chip()), "np-pip".into()) {
             self.pip_open = !self.pip_open;
         }
         rx -= 46.0;
         if self.icon_btn(ui, Pos2::new(rx, y + 18.0), 18.0, Ic::Expand,
-            if self.focus { pal.accent } else { Color32::WHITE },
-            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 90)), "np-focus".into()) {
+            if self.focus { pal.accent } else { pal.fg() },
+            Some(pal.chip()), "np-focus".into()) {
             self.focus = !self.focus;
         }
         y += 44.0;
@@ -6322,8 +6394,8 @@ impl App {
             let r = Rect::from_min_size(Pos2::new(cx, y), Vec2::new(cw, 26.0));
             let active = self.np_tab == tab;
             if self.pill(ui, r, label,
-                if active { Color32::WHITE } else { Color32::from_rgba_unmultiplied(255, 255, 255, 38) },
-                if active { Color32::BLACK } else { Color32::WHITE },
+                if active { pal.fg() } else { pal.fg_a(38) },
+                if active { pal.panel } else { pal.fg() },
                 fid(11.5, 700), format!("np-tab-{}", label)) {
                 self.np_tab = tab;
             }
@@ -6331,7 +6403,7 @@ impl App {
         }
         y += 34.0;
         p.line_segment([Pos2::new(x, y), Pos2::new(x + w, y)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)));
+            Stroke::new(1.0, pal.fg_a(40)));
         y += 14.0;
         let content = Rect::from_min_max(Pos2::new(x, y), Pos2::new(x + w, rect.bottom() - 14.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
@@ -6376,9 +6448,9 @@ impl App {
         let w = rect.width();
         let mut y = rect.top() + 6.0;
         let Some(cur) = self.current.clone() else {
-            draw_text(&p, Pos2::new(x, y), "Belum ada lagu diputar", fid(17.0, 800), Color32::WHITE);
+            draw_text(&p, Pos2::new(x, y), "Belum ada lagu diputar", fid(17.0, 800), pal.fg());
             draw_text(&p, Pos2::new(x, y + 28.0), "Pilih lagu di Beranda atau Cari.",
-                fid(14.0, 400), Color32::from_rgba_unmultiplied(255, 255, 255, 180));
+                fid(14.0, 400), pal.fg_a(180));
             return;
         };
         let st = self.player.snapshot();
@@ -6394,37 +6466,37 @@ impl App {
         // judul + artis
         let lines = wrap2(&p, &cur.title, fid(22.0, 800), w);
         for l in &lines {
-            draw_text(&p, Pos2::new(x, y), l, fid(22.0, 800), Color32::WHITE);
+            draw_text(&p, Pos2::new(x, y), l, fid(22.0, 800), pal.fg());
             y += 27.0;
         }
         draw_text(&p, Pos2::new(x, y + 2.0),
             &trunc(&p, &cur.artist, fid(15.0, 600), w), fid(15.0, 600),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+            pal.fg_a(185));
         y += 44.0;
         // progres
         let dur = self.current_dur(&st);
         let disp_pos = if self.player_started { st.pos } else { self.restore_pos };
         draw_text(&p, Pos2::new(x, y - 7.0), &fmt_t(disp_pos), fid(12.0, 400),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 180));
+            pal.fg_a(180));
         let dt = if dur > 0.0 { fmt_t(dur) } else { "–:––".to_string() };
         draw_text(&p, Pos2::new(x + w - text_w(&p, &dt, fid(12.0, 400)), y - 7.0), &dt,
-            fid(12.0, 400), Color32::from_rgba_unmultiplied(255, 255, 255, 180));
+            fid(12.0, 400), pal.fg_a(180));
         self.progress_bar(ui, Rect::from_min_size(Pos2::new(x + 42.0, y - 2.0),
             Vec2::new(w - 84.0, 4.0)), pal, "np-progress", true);
         y += 26.0;
         if st.buffering || (self.loading_track && self.player_started) {
             draw_text(&p, Pos2::new(x, y - 16.0), "Memuat stream…",
-                fid(11.5, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 170));
+                fid(11.5, 600), pal.fg_a(170));
         } else if st.first_sound_ms > 0 && self.track_change_at.elapsed().as_secs() < 6 {
             draw_text(&p, Pos2::new(x, y - 16.0),
                 &format!("Bunyi dalam {:.1} dtk", st.first_sound_ms as f32 / 1000.0),
-                fid(11.5, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 140));
+                fid(11.5, 600), pal.fg_a(140));
         }
         // kontrol besar
         let cy = y + 36.0;
         let cx = x + w / 2.0;
         if self.loading_track || st.buffering {
-            p.circle_filled(Pos2::new(cx, cy), 28.0, Color32::WHITE);
+            p.circle_filled(Pos2::new(cx, cy), 28.0, pal.fg());
             let a = self.frame as f32 * 0.12;
             p.circle_stroke(Pos2::new(cx, cy), 15.0,
                 Stroke::new(3.5, Color32::from_rgba_unmultiplied(0, 0, 0, 60)));
@@ -6436,30 +6508,30 @@ impl App {
         } else {
             // glow hijau halus seperti screenshot
             p.circle_filled(Pos2::new(cx, cy + 5.0), 32.0,
-                Color32::from_rgba_unmultiplied(0x1e, 0xd7, 0x60, 34));
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 34));
             let resp = self.hit(ui, Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(56.0)),
                 "np-play".into());
             let hov = self.anim(ui, "np-play-hov".into(), if resp.hovered() { 1.0 } else { 0.0 }, 0.15);
             let press = self.press_scale(ui, "np-play", resp.is_pointer_button_down_on());
-            p.circle_filled(Pos2::new(cx, cy), (28.0 + 1.4 * hov) * press, Color32::WHITE);
-            self.play_pause_icon(ui, Pos2::new(cx, cy), 24.0 * press, st.playing, Color32::BLACK, "np");
+            p.circle_filled(Pos2::new(cx, cy), (28.0 + 1.4 * hov) * press, pal.fg());
+            self.play_pause_icon(ui, Pos2::new(cx, cy), 24.0 * press, st.playing, pal.panel, "np");
             if resp.clicked() { self.toggle_play(); }
         }
         if self.icon_btn(ui, Pos2::new(cx - 104.0, cy), 16.0, Ic::Shuffle,
-            if self.store.shuffle { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) },
+            if self.store.shuffle { pal.accent } else { pal.fg_a(200) },
             None, "np-shuffle".into()) {
             self.store.shuffle = !self.store.shuffle;
             self.store.save();
             self.toast(if self.store.shuffle { "Acak nyala" } else { "Acak mati" });
         }
-        if self.icon_btn(ui, Pos2::new(cx - 62.0, cy), 17.0, Ic::Prev, Color32::WHITE, None, "np-prev".into()) {
+        if self.icon_btn(ui, Pos2::new(cx - 62.0, cy), 17.0, Ic::Prev, pal.fg(), None, "np-prev".into()) {
             self.prev_track();
         }
-        if self.icon_btn(ui, Pos2::new(cx + 62.0, cy), 17.0, Ic::Next, Color32::WHITE, None, "np-next".into()) {
+        if self.icon_btn(ui, Pos2::new(cx + 62.0, cy), 17.0, Ic::Next, pal.fg(), None, "np-next".into()) {
             self.next_track(false);
         }
         let rep_col = if self.store.repeat > 0 { pal.accent }
-            else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) };
+            else { pal.fg_a(200) };
         if self.icon_btn(ui, Pos2::new(cx + 104.0, cy), 16.0, Ic::Repeat, rep_col, None, "np-repeat".into()) {
             self.store.repeat = (self.store.repeat + 1) % 3;
             self.store.save();
@@ -6473,37 +6545,37 @@ impl App {
         y = cy + 46.0;
         // aksi: hati + ⋮ unduh
         let fav = self.store.is_fav(&cur.id);
-        let bg = Some(Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+        let bg = Some(pal.fg_a(20));
         if self.icon_btn(ui, Pos2::new(x + 18.0, y + 18.0), 18.0,
             if fav { Ic::HeartFill } else { Ic::Heart },
-            if fav { pal.accent } else { Color32::WHITE }, bg, "np-fav".into()) {
+            if fav { pal.accent } else { pal.fg() }, bg, "np-fav".into()) {
             self.toggle_fav_pop(&cur);
         }
-        if self.icon_btn(ui, Pos2::new(x + 62.0, y + 18.0), 18.0, Ic::Plus, Color32::WHITE, bg, "np-add".into()) {
+        if self.icon_btn(ui, Pos2::new(x + 62.0, y + 18.0), 18.0, Ic::Plus, pal.fg(), bg, "np-add".into()) {
             // + langsung tambah ke antrean (beda dari ⋮ yang membuka menu)
             self.add_queue(cur.clone());
         }
         if self.icon_btn(ui, Pos2::new(x + 106.0, y + 18.0), 18.0, Ic::Dots,
-            if fav { pal.accent } else { Color32::WHITE }, bg, "np-dots".into()) {
+            if fav { pal.accent } else { pal.fg() }, bg, "np-dots".into()) {
             self.open_menu(cur.clone(), Pos2::new(x + 86.0, y + 44.0), None, None);
         }
-        if self.icon_btn(ui, Pos2::new(x + 150.0, y + 18.0), 18.0, Ic::Download, Color32::WHITE, bg, "np-dl".into()) {
+        if self.icon_btn(ui, Pos2::new(x + 150.0, y + 18.0), 18.0, Ic::Download, pal.fg(), bg, "np-dl".into()) {
             self.download(cur.clone());
         }
         y += 56.0;
         // kartu autoplay
         let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, 72.0));
-        rrect(&p, card, 12.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
-        rrect_stroke(&p, card, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)));
-        draw_text(&p, Pos2::new(x + 16.0, y + 13.0), "Autoplay radio", fid(15.5, 800), Color32::WHITE);
+        rrect(&p, card, 12.0, pal.fg_a(26));
+        rrect_stroke(&p, card, 12.0, Stroke::new(1.0, pal.fg_a(60)));
+        draw_text(&p, Pos2::new(x + 16.0, y + 13.0), "Autoplay radio", fid(15.5, 800), pal.fg());
         draw_text(&p, Pos2::new(x + 16.0, y + 38.0), "Lagu habis, lanjut lagu setipe",
-            fid(12.5, 400), Color32::from_rgba_unmultiplied(255, 255, 255, 180));
+            fid(12.5, 400), pal.fg_a(180));
         let label = if self.store.autoplay { "NYALA" } else { "MATI" };
         let bw = text_w(&p, label, fid(13.0, 800)) + 30.0;
         let br = Rect::from_min_size(Pos2::new(card.right() - bw - 14.0, y + 17.0), Vec2::new(bw, 38.0));
         if self.pill(ui, br, label,
-            if self.store.autoplay { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 50) },
-            if self.store.autoplay { Color32::BLACK } else { Color32::WHITE },
+            if self.store.autoplay { pal.accent } else { pal.fg_a(50) },
+            if self.store.autoplay { Color32::BLACK } else { pal.fg() },
             fid(13.0, 800), "np-autoplay".into()) {
             self.store.autoplay = !self.store.autoplay;
             self.store.save();
@@ -6515,7 +6587,7 @@ impl App {
             let sr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(half, 40.0));
             let speed_label = format!("Kecepatan {}×", self.store.speed);
             if self.pill(ui, sr, &speed_label,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 30), Color32::WHITE,
+                pal.fg_a(30), pal.fg(),
                 fid(13.0, 700), "np-speed".into()) {
                 let v = self.store.cycle_speed();
                 self.store.save();
@@ -6526,7 +6598,7 @@ impl App {
             let cf_label = if self.store.crossfade_secs == 0 { "Crossfade mati".to_string() }
                 else { format!("Crossfade {} dtk", self.store.crossfade_secs) };
             if self.pill(ui, cr, &cf_label,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 30), Color32::WHITE,
+                pal.fg_a(30), pal.fg(),
                 fid(13.0, 700), "np-crossfade".into()) {
                 let v = self.store.cycle_crossfade();
                 self.store.save();
@@ -6538,8 +6610,8 @@ impl App {
         }
         // pill berikutnya (bar kosong di screenshot -> isi info berikutnya)
         let bar = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, 42.0));
-        rrect(&p, bar, 21.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30));
-        rrect_stroke(&p, bar, 21.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
+        rrect(&p, bar, 21.0, pal.fg_a(30));
+        rrect_stroke(&p, bar, 21.0, Stroke::new(1.0, pal.fg_a(45)));
         let next_label = self.queue.get(self.qidx + 1)
             .map(|t| format!("Berikutnya: {} — {}", t.title, t.artist))
             .unwrap_or_else(|| if self.store.autoplay {
@@ -6547,7 +6619,7 @@ impl App {
             } else { "Berikutnya: —".into() });
         draw_text(&p, Pos2::new(x + 18.0, y + 12.0),
             &trunc(&p, &next_label, fid(12.5, 600), w - 36.0), fid(12.5, 600),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+            pal.fg_a(190));
         if self.hit(ui, bar, "np-next-bar".into()).clicked() { self.np_tab = NpTab::Antrean; }
         y += 58.0;
         // Bagikan / Antrean (pill Radio dihapus: dobel dengan kartu Autoplay di atas)
@@ -6556,15 +6628,15 @@ impl App {
         let bx = x + (w - total) / 2.0;
         let sr = Rect::from_min_size(Pos2::new(bx, y), Vec2::new(share_w, 38.0));
         let resp = self.hit(ui, sr, "np-share".into());
-        rrect(&p, sr, 19.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
-        icon(&p, Ic::Share, Pos2::new(sr.left() + 24.0, sr.center().y), 16.0, Color32::WHITE);
-        draw_text(&p, Pos2::new(sr.left() + 40.0, sr.center().y - 9.0), "Bagikan", fid(13.5, 700), Color32::WHITE);
+        rrect(&p, sr, 19.0, pal.fg_a(40));
+        icon(&p, Ic::Share, Pos2::new(sr.left() + 24.0, sr.center().y), 16.0, pal.fg());
+        draw_text(&p, Pos2::new(sr.left() + 40.0, sr.center().y - 9.0), "Bagikan", fid(13.5, 700), pal.fg());
         if resp.clicked() { self.share(ctx, &cur); }
         let ar = Rect::from_min_size(Pos2::new(bx + share_w + 10.0, y), Vec2::new(118.0, 38.0));
         let resp = self.hit(ui, ar, "np-queue-btn".into());
-        rrect(&p, ar, 19.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
-        icon(&p, Ic::Queue, Pos2::new(ar.left() + 28.0, ar.center().y), 17.0, Color32::WHITE);
-        draw_text(&p, Pos2::new(ar.left() + 46.0, ar.center().y - 9.0), "Antrean", fid(13.5, 700), Color32::WHITE);
+        rrect(&p, ar, 19.0, pal.fg_a(40));
+        icon(&p, Ic::Queue, Pos2::new(ar.left() + 28.0, ar.center().y), 17.0, pal.fg());
+        draw_text(&p, Pos2::new(ar.left() + 46.0, ar.center().y - 9.0), "Antrean", fid(13.5, 700), pal.fg());
         if resp.clicked() { self.np_tab = NpTab::Antrean; }
         y += 54.0;
         // kartu lirik
@@ -6572,13 +6644,13 @@ impl App {
             let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, 76.0));
             let resp = self.hit(ui, card, "np-lyric-card".into());
             rrect(&p, card, 10.0, Color32::from_rgba_unmultiplied(0, 0, 0, 70));
-            draw_text(&p, Pos2::new(x + 16.0, y + 12.0), "Lirik", fid(14.5, 800), Color32::WHITE);
+            draw_text(&p, Pos2::new(x + 16.0, y + 12.0), "Lirik", fid(14.5, 800), pal.fg());
             let line = self.active_lyric_line(st.pos)
                 .unwrap_or_else(|| if self.lyrics_loading { "Memuat lirik…".into() }
                     else { "Ketuk untuk lihat lirik".into() });
             draw_text(&p, Pos2::new(x + 16.0, y + 38.0),
                 &trunc(&p, &line, fid(14.0, 400), w - 32.0), fid(14.0, 400),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+                pal.fg_a(200));
             if resp.clicked() { self.np_tab = NpTab::Lirik; }
         }
         if !self.load_error.is_empty() {
@@ -6617,38 +6689,38 @@ impl App {
             let bw = (text_w(&p, karaoke_label, fid(12.5, 800)) + 22.0).min(w * 0.42);
             let br = Rect::from_min_size(Pos2::new(bx, y), Vec2::new(bw, 34.0));
             if self.pill(ui, br, karaoke_label,
-                if karaoke { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) },
-                if karaoke { Color32::BLACK } else { Color32::WHITE },
+                if karaoke { pal.accent } else { pal.fg_a(36) },
+                if karaoke { Color32::BLACK } else { pal.fg() },
                 fid(12.5, 800), "lyr-karaoke".into()) { act = Some("karaoke"); }
             bx += bw + 8.0;
             let fw = ((w - bw - 16.0) * 0.55).max(84.0);
             let br = Rect::from_min_size(Pos2::new(bx, y), Vec2::new(fw, 34.0));
             if self.pill(ui, br, "Layar penuh",
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::WHITE,
+                pal.fg_a(36), pal.fg(),
                 fid(12.5, 700), "lyr-fullscreen".into()) { act = Some("fullscreen"); }
             bx += fw + 8.0;
             let br = Rect::from_min_size(Pos2::new(bx, y),
                 Vec2::new((rect.right() - bx).max(70.0), 34.0));
             if self.pill(ui, br, "Coba lagi",
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::WHITE,
+                pal.fg_a(36), pal.fg(),
                 fid(12.5, 700), "lyr-retry".into()) { act = Some("retry"); }
         }
         y += 42.0;
         {
             draw_text(&p, Pos2::new(rect.left(), y + 6.0),
                 &format!("Timing {:+.1} dtk", offset), fid(12.5, 600),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+                pal.fg_a(190));
             let minus = Rect::from_min_size(Pos2::new(rect.left() + 118.0, y), Vec2::new(44.0, 32.0));
             if self.pill(ui, minus, "−0,1",
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::WHITE,
+                pal.fg_a(36), pal.fg(),
                 fid(12.5, 800), "lyr-offset-minus".into()) { act = Some("offset-"); }
             let plus = Rect::from_min_size(Pos2::new(rect.left() + 168.0, y), Vec2::new(44.0, 32.0));
             if self.pill(ui, plus, "+0,1",
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::WHITE,
+                pal.fg_a(36), pal.fg(),
                 fid(12.5, 800), "lyr-offset-plus".into()) { act = Some("offset+"); }
             let share_r = Rect::from_min_size(Pos2::new(rect.right() - 118.0, y), Vec2::new(118.0, 32.0));
             if self.pill(ui, share_r, "Bagikan lirik",
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::WHITE,
+                pal.fg_a(36), pal.fg(),
                 fid(12.5, 700), "lyr-share".into()) { act = Some("share"); }
         }
         y += 40.0;
@@ -6658,8 +6730,8 @@ impl App {
             let bw = (text_w(&p, roman_label, fid(12.5, 800)) + 22.0).min(w * 0.48);
             let br = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(bw, 34.0));
             if self.pill(ui, br, roman_label,
-                if roman_on { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) },
-                if roman_on { Color32::BLACK } else { Color32::WHITE },
+                if roman_on { pal.accent } else { pal.fg_a(36) },
+                if roman_on { Color32::BLACK } else { pal.fg() },
                 fid(12.5, 800), "lyr-romanize".into()) { act = Some("romanize"); }
             let tr_label = match self.store.lyric_translate.as_str() {
                 "id" => if self.lyrics_translate_loading { "Terjemahan ID…" } else { "Terjemahan: Indonesia" },
@@ -6670,16 +6742,16 @@ impl App {
                 Vec2::new((rect.right() - rect.left() - bw - 8.0).max(90.0), 34.0));
             if self.pill(ui, br, tr_label,
                 if self.store.lyric_translate.is_empty() {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                    pal.fg_a(36)
                 } else { pal.accent },
-                if self.store.lyric_translate.is_empty() { Color32::WHITE } else { Color32::BLACK },
+                if self.store.lyric_translate.is_empty() { pal.fg() } else { Color32::BLACK },
                 fid(12.5, 700), "lyr-translate".into()) { act = Some("translate"); }
         }
         y += 42.0;
         if !self.lyrics_source.is_empty() {
             draw_text(&p, Pos2::new(rect.left(), y),
                 &format!("Sumber lirik: {}", self.lyrics_source), fid(11.5, 400),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 150));
+                pal.fg_a(150));
             y += 20.0;
         }
         match act {
@@ -6758,7 +6830,7 @@ impl App {
             if loading {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
                 draw_text(&p, Pos2::new(r.left(), r.top()), "Memuat lirik…", fid(14.5, 600),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+                    pal.fg_a(190));
             } else if !lyrics.is_empty() {
                 for (i, (t, line)) in lyrics.iter().enumerate() {
                     if line.is_empty() { ui.add_space(14.0); continue; }
@@ -6791,7 +6863,7 @@ impl App {
                         _ => 97.0,
                     };
                     let alpha = (base_alpha + (255.0 - base_alpha) * ease_out_cubic(av)) as u8;
-                    let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                    let col = pal.fg_a(alpha);
                     for (li, l) in lines.iter().enumerate() {
                         draw_text(&p, Pos2::new(r.left(), r.top() + li as f32 * lh), l,
                             fid(fsize, weight), col);
@@ -6800,7 +6872,7 @@ impl App {
                     if !roman.is_empty() {
                         draw_text(&p, Pos2::new(r.left(), sy),
                             &trunc(&p, &roman, fid(14.5, 600), w - 8.0), fid(14.5, 600),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 165));
+                            pal.fg_a(165));
                         sy += 21.0;
                     }
                     if !trans.is_empty() {
@@ -6830,13 +6902,13 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
                     for (li, l) in lines.iter().enumerate() {
                         draw_text(&p, Pos2::new(r.left(), r.top() + li as f32 * fsize * 1.4), l,
-                            fid(fsize, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 215));
+                            fid(fsize, 600), pal.fg_a(215));
                     }
                     let mut sy = r.top() + lines.len() as f32 * fsize * 1.4;
                     if !roman.is_empty() {
                         draw_text(&p, Pos2::new(r.left(), sy),
                             &trunc(&p, &roman, fid(14.5, 600), w - 8.0), fid(14.5, 600),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 165));
+                            pal.fg_a(165));
                         sy += 21.0;
                     }
                     if !trans.is_empty() {
@@ -6849,10 +6921,10 @@ impl App {
             } else {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
                 draw_text(&p, Pos2::new(r.left(), r.top()), "Lirik belum ditemukan untuk lagu ini.",
-                    fid(14.5, 600), Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+                    fid(14.5, 600), pal.fg_a(190));
                 draw_text(&p, Pos2::new(r.left(), r.top() + 26.0),
                     "Ketuk \"Coba lagi\" di atas.", fid(13.0, 400),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 150));
+                    pal.fg_a(150));
             }
             ui.add_space(40.0);
         });
@@ -6864,12 +6936,12 @@ impl App {
     fn mini_player(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Pal, ctx: &egui::Context) {
         let p = ui.painter().clone();
         let base = self.cover_base();
-        rrect(&p, rect, 12.0, Color32::BLACK);
+        rrect(&p, rect, 12.0, pal.panel);
         self.cover_blur_bg(ui, rect, 12.0, 88);
-        grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 96),
-            Color32::from_rgba_unmultiplied(10,10,10,150));
+        grad_v(&p, rect, 12.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if pal.light { 10 } else { 96 }),
+            Color32::from_rgba_unmultiplied(pal.panel.r(),pal.panel.g(),pal.panel.b(),150));
         p.line_segment([Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), rect.top())],
-            Stroke::new(1.0, Color32::from_rgb(0x28,0x28,0x28)));
+            Stroke::new(1.0, pal.line));
         let Some(cur) = self.current.clone() else { return; };
         let st = self.player.snapshot();
         let cy = rect.center().y;
@@ -6879,14 +6951,14 @@ impl App {
         if self.hit(ui, cov, "mini-cover".into()).clicked() { self.np_open = true; }
         let tx = cov.right() + 12.0;
         draw_text(&p, Pos2::new(tx, cy - 20.0),
-            &trunc(&p, &cur.title, fid(13.5, 600), 210.0), fid(13.5, 600), Color32::WHITE);
+            &trunc(&p, &cur.title, fid(13.5, 600), 210.0), fid(13.5, 600), pal.fg());
         draw_text(&p, Pos2::new(tx, cy + 2.0),
             &trunc(&p, &cur.artist, fid(11.5, 400), 210.0), fid(11.5, 400),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+            pal.fg_a(185));
         let fav = self.store.is_fav(&cur.id);
         if self.icon_btn(ui, Pos2::new(rect.left() + 322.0, cy), 16.0,
             if fav { Ic::HeartFill } else { Ic::Heart },
-            if fav { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) },
+            if fav { pal.accent } else { pal.fg_a(200) },
             None, "mini-fav".into()) {
             self.toggle_fav_pop(&cur);
         }
@@ -6894,16 +6966,16 @@ impl App {
         let cx = rect.center().x + 30.0;
         let by = rect.top() + 30.0;
         if self.icon_btn(ui, Pos2::new(cx - 104.0, by), 15.0, Ic::Shuffle,
-            if self.store.shuffle { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) },
+            if self.store.shuffle { pal.accent } else { pal.fg_a(200) },
             None, "mini-shuffle".into()) {
             self.store.shuffle = !self.store.shuffle;
             self.store.save();
         }
-        if self.icon_btn(ui, Pos2::new(cx - 62.0, by), 16.0, Ic::Prev, Color32::WHITE, None, "mini-prev".into()) {
+        if self.icon_btn(ui, Pos2::new(cx - 62.0, by), 16.0, Ic::Prev, pal.fg(), None, "mini-prev".into()) {
             self.prev_track();
         }
         if self.loading_track || st.buffering {
-            p.circle_filled(Pos2::new(cx, by), 18.0, Color32::WHITE);
+            p.circle_filled(Pos2::new(cx, by), 18.0, pal.fg());
             let a = self.frame as f32 * 0.12;
             p.add(egui::Shape::line((0..=10).map(|i| {
                 let t = a + i as f32 / 10.0 * 2.2;
@@ -6915,15 +6987,15 @@ impl App {
                 "mini-play".into());
             let hov = self.anim(ui, "mini-play-hov".into(), if resp.hovered() { 1.0 } else { 0.0 }, 0.15);
             let press = self.press_scale(ui, "mini-play", resp.is_pointer_button_down_on());
-            p.circle_filled(Pos2::new(cx, by), (18.0 + 1.4 * hov) * press, Color32::WHITE);
-            self.play_pause_icon(ui, Pos2::new(cx, by), 17.0 * press, st.playing, Color32::BLACK, "mini");
+            p.circle_filled(Pos2::new(cx, by), (18.0 + 1.4 * hov) * press, pal.fg());
+            self.play_pause_icon(ui, Pos2::new(cx, by), 17.0 * press, st.playing, pal.panel, "mini");
             if resp.clicked() { self.toggle_play(); }
         }
-        if self.icon_btn(ui, Pos2::new(cx + 62.0, by), 16.0, Ic::Next, Color32::WHITE, None, "mini-next".into()) {
+        if self.icon_btn(ui, Pos2::new(cx + 62.0, by), 16.0, Ic::Next, pal.fg(), None, "mini-next".into()) {
             self.next_track(false);
         }
         if self.icon_btn(ui, Pos2::new(cx + 104.0, by), 15.0, Ic::Repeat,
-            if self.store.repeat > 0 { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) },
+            if self.store.repeat > 0 { pal.accent } else { pal.fg_a(200) },
             None, "mini-repeat".into()) {
             self.store.repeat = (self.store.repeat + 1) % 3;
             self.store.save();
@@ -6938,10 +7010,10 @@ impl App {
         let py = rect.bottom() - 22.0;
         let disp_pos = if self.player_started { st.pos } else { self.restore_pos };
         draw_text(&p, Pos2::new(px - 40.0, py - 7.0), &fmt_t(disp_pos), fid(11.5, 400),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+            pal.fg_a(185));
         draw_text(&p, Pos2::new(px + pw + 10.0, py - 7.0),
             &(if dur > 0.0 { fmt_t(dur) } else { "–:––".to_string() }), fid(11.5, 400),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+            pal.fg_a(185));
         self.progress_bar(ui, Rect::from_min_size(Pos2::new(px, py - 2.0), Vec2::new(pw, 4.0)),
             pal, "mini-progress", true);
         // kanan
@@ -6953,40 +7025,78 @@ impl App {
         rx -= 128.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0,
             if self.store.muted { Ic::Mute } else { Ic::Vol },
-            Color32::WHITE, None, "mini-mute".into()) {
+            pal.fg(), None, "mini-mute".into()) {
             self.toggle_mute();
         }
         rx -= 40.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0, Ic::Expand,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200), None, "mini-expand".into()) {
+            pal.fg_a(200), None, "mini-expand".into()) {
             self.np_open = true;
             self.focus = !self.focus;
         }
         rx -= 40.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0, Ic::Queue,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200), None, "mini-queue".into()) {
+            pal.fg_a(200), None, "mini-queue".into()) {
             self.np_open = true;
             self.np_tab = NpTab::Antrean;
         }
         rx -= 40.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0, Ic::Mic,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200), None, "mini-lyrics".into()) {
+            pal.fg_a(200), None, "mini-lyrics".into()) {
             self.np_open = true;
             self.np_tab = NpTab::Lirik;
         }
         rx -= 40.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0, Ic::Share,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200), None, "mini-share".into()) {
+            pal.fg_a(200), None, "mini-share".into()) {
             self.share(ctx, &cur);
         }
         rx -= 40.0;
         if self.icon_btn(ui, Pos2::new(rx, cy), 15.0, Ic::Pip,
-            if self.pip_open { pal.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 200) },
+            if self.pip_open { pal.accent } else { pal.fg_a(200) },
             None, "mini-pip".into()) {
             self.pip_open = !self.pip_open;
         }
     }
 
+    fn save_profile_name(&mut self) {
+        let name = self.profile_input.trim().chars().take(40).collect::<String>();
+        if name.is_empty() { self.toast("Isi nama dulu ya"); return; }
+        self.store.profile_name = name.clone();
+        self.profile_input = name.clone();
+        self.store.save();
+        self.profile_prompt = false;
+        self.toast(format!("Halo, {}!", name));
+    }
+    fn profile_prompt_dialog(&mut self, ui: &mut egui::Ui, full: Rect, pal: &Pal, ctx: &egui::Context) {
+        if !self.profile_prompt { return; }
+        let p = ui.painter().clone();
+        p.rect_filled(full, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0,0,0,165));
+        let dw = 430.0f32.min(full.width() - 32.0);
+        let rect = Rect::from_center_size(full.center(), Vec2::new(dw, 300.0));
+        rrect(&p, rect, 18.0, pal.panel);
+        rrect_stroke(&p, rect, 18.0, Stroke::new(1.0, pal.line));
+        p.circle_filled(Pos2::new(rect.left() + 52.0, rect.top() + 52.0), 26.0, pal.accent);
+        let ini = profile_initial(&self.profile_input);
+        draw_text(&p, Pos2::new(rect.left() + 52.0 - text_w(&p, &ini, fid(24.0, 900)) / 2.0, rect.top() + 37.0), &ini, fid(24.0, 900), Color32::BLACK);
+        draw_text(&p, Pos2::new(rect.left() + 92.0, rect.top() + 30.0), "Halo, selamat datang", fid(24.0, 900), pal.text);
+        draw_text(&p, Pos2::new(rect.left() + 92.0, rect.top() + 62.0), "Mau dipanggil apa di AdiPlay?", fid(14.0, 600), pal.muted);
+        let input_r = Rect::from_min_size(Pos2::new(rect.left() + 28.0, rect.top() + 118.0), Vec2::new(dw - 56.0, 52.0));
+        rrect(&p, input_r, 12.0, pal.card2);
+        rrect_stroke(&p, input_r, 12.0, Stroke::new(1.5, pal.accent));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(input_r.shrink2(Vec2::new(16.0, 10.0))));
+        let resp = child.add(egui::TextEdit::singleline(&mut self.profile_input)
+            .id(egui::Id::new("profile-name-input")).hint_text("Nama kamu")
+            .font(fid(17.0, 700)).text_color(pal.text).frame(false));
+        resp.request_focus();
+        if resp.has_focus() { self.text_typing = true; }
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let br = Rect::from_min_size(Pos2::new(rect.left() + 28.0, rect.bottom() - 76.0), Vec2::new(dw - 56.0, 48.0));
+        if self.pill(ui, br, "Mulai dengar", pal.accent, Color32::BLACK, fid(15.0, 800), "profile-save".into()) || enter {
+            self.save_profile_name();
+        }
+        draw_text(&p, Pos2::new(rect.left() + 28.0, rect.bottom() - 22.0), "Bisa diganti kapan saja di Profil & Pengaturan.", fid(12.0, 400), pal.muted);
+    }
     fn menu_popup(&mut self, ui: &mut egui::Ui, full: Rect, pal: &Pal, ctx: &egui::Context) {
         let Some(menu) = self.menu.clone() else { return; };
         let t = menu.track.clone();
@@ -7281,7 +7391,7 @@ impl App {
             "Catatan rilis", fid(14.0, 800), pal.text);
         let notes = if rel.notes.is_empty() {
             "(Tidak ada catatan rilis dari GitHub.)".to_string()
-        } else { rel.notes.clone() };
+        } else { clean_release_notes(&rel.notes) };
         let note_lines = wrap_lines(&p, &notes, fid(13.0, 400), dw - 64.0);
         let notes_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 20.0, rect.top() + 136.0),
@@ -7755,6 +7865,16 @@ impl eframe::App for App {
         }
 
         let pal = self.current_pal();
+        {
+            let mut vis = if pal.light { egui::Visuals::light() } else { egui::Visuals::dark() };
+            vis.override_text_color = Some(pal.text);
+            vis.panel_fill = pal.panel;
+            vis.window_fill = pal.panel;
+            vis.extreme_bg_color = pal.card2;
+            vis.selection.bg_fill = pal.accent;
+            vis.selection.stroke.color = Color32::BLACK;
+            ctx.set_visuals(vis);
+        }
         let full = ctx.screen_rect();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
@@ -7791,7 +7911,7 @@ impl eframe::App for App {
                     Vec2::new(center_w.max(320.0), body.height()));
                 rrect(&p, center.translate(Vec2::new(0.0,4.0)), 12.0, Color32::from_rgba_unmultiplied(0,0,0,90));
                 rrect(&p, center, 12.0, pal.panel);
-                rrect_stroke(&p, center, 12.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,23)));
+                rrect_stroke(&p, center, 12.0, Stroke::new(1.0, pal.line));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(center));
                 child.set_clip_rect(center);
                 let tb = Rect::from_min_size(Pos2::new(center.left() + 24.0, center.top() + 12.0),
@@ -7870,14 +7990,23 @@ impl eframe::App for App {
                         Vec2::new(tw, 44.0));
                     rrect(&p, r.translate(Vec2::new(0.0, 4.0)), 10.0,
                         Color32::from_rgba_unmultiplied(0,0,0,110));
-                    rrect(&p, r, 10.0, Color32::from_rgb(0x2a,0x2a,0x2a));
+                    rrect(&p, r, 10.0, pal.card2);
                     rrect(&p, Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 8.0),
                         Vec2::new(4.0, r.height() - 16.0)), 2.0, pal.accent);
                     draw_text(&p, Pos2::new(r.left() + 24.0, r.center().y - 10.0),
                         &trunc(&p, &self.toast.clone(), fid(14.0, 600), tw - 42.0),
-                        fid(14.0, 600), Color32::WHITE);
+                        fid(14.0, 600), pal.text);
                     ctx.request_repaint_after(std::time::Duration::from_millis(300));
                 }
+                if !self.np_open && self.current.is_some() && !self.focus {
+                    let br = Rect::from_min_size(Pos2::new(body.right() - 196.0, body.top() + 12.0), Vec2::new(184.0, 42.0));
+                    let resp = self.hit(ui, br, "np-show".into()).on_hover_text("Tampilkan panel Sedang Diputar");
+                    rrect(&p, br, 21.0, pal.accent);
+                    icon(&p, Ic::ChevL, Pos2::new(br.left() + 24.0, br.center().y), 18.0, Color32::BLACK);
+                    draw_text(&p, Pos2::new(br.left() + 42.0, br.center().y - 9.0), "Sedang Diputar", fid(13.5, 800), Color32::BLACK);
+                    if resp.clicked() { self.np_open = true; }
+                }
+                self.profile_prompt_dialog(ui, full, &pal, ctx);
                 self.menu_popup(ui, full, &pal, ctx);
                 self.share_dialog(ui, full, &pal, ctx);
                 self.update_dialog(ui, full, &pal, ctx);
