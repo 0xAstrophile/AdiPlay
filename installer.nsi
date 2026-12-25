@@ -16,7 +16,7 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AdiPlay-Native" "DisplayName" "AdiPlay-Native"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AdiPlay-Native" "UninstallString" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AdiPlay-Native" "DisplayIcon" "$INSTDIR\AdiPlay-Native.exe,0"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AdiPlay-Native" "DisplayVersion" "3.2.3-native"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AdiPlay-Native" "DisplayVersion" "3.2.4-native"
 SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\AdiPlay-Native.exe"

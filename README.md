@@ -122,7 +122,7 @@ uploaded anywhere, and there is no account to create.
 
 ## Screenshots
 
-Fresh screenshots from **v3.2.3-native** (desktop) and the Android companion.
+Fresh screenshots from **v3.2.4-native** (desktop) and the Android companion.
 
 | Home (dark) | Light theme |
 | --- | --- |
@@ -135,6 +135,8 @@ Fresh screenshots from **v3.2.3-native** (desktop) and the Android companion.
 | ![Lyrics with romanization and translation](docs/screenshots/lyrics.png) | ![Your Library](docs/screenshots/library.png) |
 | **Downloads** | **Settings** |
 | ![Downloads](docs/screenshots/downloads.png) | ![Settings](docs/screenshots/settings.png) |
+| **Clean lyrics panel** | **Lyrics settings menu** |
+| ![Lyrics panel with one compact icon row](docs/screenshots/lyrics-clean.png) | ![Lyrics settings in one three-dot menu](docs/screenshots/lyrics-menu.png) |
 | **Lyrics candidate picker** | **Floating PiP compact lyrics** |
 | ![Lyrics candidate picker](docs/screenshots/lyrics-candidates.png) | ![Floating PiP with compact lyrics](docs/screenshots/pip-lyrics.png) |
 

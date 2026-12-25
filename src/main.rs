@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use store::{SavedItem, Store, Track};
 
-const VERSION: &str = "v3.2.3-native";
+const VERSION: &str = "v3.2.4-native";
 const QUOTES: &[&str] = &[
     "“Sesungguhnya bersama kesulitan ada kemudahan.” — QS Asy-Syarh 94:6",
     "“Allah tidak membebani seseorang melainkan sesuai kesanggupannya.” — QS Al-Baqarah 2:286",
@@ -870,6 +870,7 @@ struct App {
     lyrics_candidates: Vec<LyricCandidate>,
     lyrics_selected: Option<usize>,
     lyrics_candidates_open: bool,
+    lyrics_menu: bool,
     lyrics_applied_offset: f32,
     lyrics_req_seq: u64,
     lyrics_choice_pending: bool,
@@ -1200,7 +1201,7 @@ impl App {
             lib_q: String::new(), playlist_rename: String::new(), playlist_rename_for: None,
             lyrics_source: String::new(), lyrics_for: String::new(),
             lyrics_candidates: vec![], lyrics_selected: None,
-            lyrics_candidates_open: false, lyrics_applied_offset: 0.0,
+            lyrics_candidates_open: false, lyrics_menu: false, lyrics_applied_offset: 0.0,
             lyrics_req_seq: 0, lyrics_choice_pending: false,
             lyrics_browse_refetched_for: String::new(),
             track_lyric_meta: HashMap::new(),
@@ -1288,6 +1289,10 @@ impl App {
                 "lyrics-candidates" => {
                     app.np_tab = NpTab::Lirik; app.store.karaoke = true;
                     app.lyrics_candidates_open = true;
+                }
+                "lyrics-clean" => { app.np_tab = NpTab::Lirik; }
+                "lyrics-menu" => {
+                    app.np_tab = NpTab::Lirik; app.lyrics_menu = true;
                 }
                 "pip-lyrics-on" => { app.pip_open = true; app.store.pip_lyrics = true; }
                 "pip-lyrics-off" => { app.pip_open = true; app.store.pip_lyrics = false; }
@@ -1385,7 +1390,8 @@ impl App {
                 ];
                 self.refresh_lyric_roman();
             }
-            "lyrics-candidates" | "pip" | "pip-lyrics-on" | "pip-lyrics-off" => {
+            "lyrics-candidates" | "lyrics-clean" | "lyrics-menu"
+            | "pip" | "pip-lyrics-on" | "pip-lyrics-off" => {
                 self.seed_demo_candidates();
             }
             "podcast" => {
@@ -3961,6 +3967,12 @@ fn hover_label(id: &str) -> String {
         ("mix", "Mix untukmu"), ("mood", "Jelajahi mood & genre"),
         ("q", "Antrean"), ("pl", "Playlist"), ("upd", "Pembaruan"), ("set", "Pengaturan"),
         ("voice", "Cari dengan suara"), ("pip", "Jendela melayang"),
+        ("lyr-karaoke", "Karaoke"), ("lyr-fullscreen", "Layar penuh"),
+        ("lyr-menu", "Pengaturan lirik"), ("lyr-retry", "Coba lagi"),
+        ("lyr-share", "Bagikan lirik"), ("lyr-romanize", "Romanisasi"),
+        ("lyr-translate", "Terjemahan lirik"),
+        ("lyr-offset-minus", "Timing lirik −0,1 detik"),
+        ("lyr-offset-plus", "Timing lirik +0,1 detik"),
         ("lyr-not-fit", "Lirik tidak pas? Pilih kandidat lain"),
         ("lyr-cand-auto", "Kembali ke lirik otomatis pilihan server"),
         ("lyr-cand", "Pakai lirik kandidat ini"),
@@ -7363,99 +7375,193 @@ impl App {
         let mut act: Option<&str> = None;
         let mut cand_act: Option<usize> = None;
         let mut cand_auto_act = false;
+        // v3.2.4: panel lirik bersih — satu baris ikon ringkas saja.
+        // Karaoke + Layar penuh tetap terlihat; kontrol sekunder
+        // (Coba lagi, Timing, Bagikan, Romanisasi, Terjemahan, Sumber,
+        // Lirik tidak pas) masuk menu titik tiga "Pengaturan lirik".
         {
-            let mut bx = rect.left();
-            let karaoke_label = if karaoke { "Karaoke NYALA" } else { "Karaoke" };
-            let bw = (text_w(&p, karaoke_label, fid(12.5, 800)) + 22.0).min(w * 0.42);
-            let br = Rect::from_min_size(Pos2::new(bx, y), Vec2::new(bw, 34.0));
-            if self.pill(ui, br, karaoke_label,
-                if karaoke { pal.accent } else { pal.fg_a(36) },
-                if karaoke { Color32::BLACK } else { pal.fg() },
-                fid(12.5, 800), "lyr-karaoke".into()) { act = Some("karaoke"); }
-            bx += bw + 8.0;
-            let fw = ((w - bw - 16.0) * 0.55).max(84.0);
-            let br = Rect::from_min_size(Pos2::new(bx, y), Vec2::new(fw, 34.0));
-            if self.pill(ui, br, "Layar penuh",
-                pal.fg_a(36), pal.fg(),
-                fid(12.5, 700), "lyr-fullscreen".into()) { act = Some("fullscreen"); }
-            bx += fw + 8.0;
-            let br = Rect::from_min_size(Pos2::new(bx, y),
-                Vec2::new((rect.right() - bx).max(70.0), 34.0));
-            if self.pill(ui, br, "Coba lagi",
-                pal.fg_a(36), pal.fg(),
-                fid(12.5, 700), "lyr-retry".into()) { act = Some("retry"); }
-        }
-        y += 42.0;
-        {
-            draw_text(&p, Pos2::new(rect.left(), y + 6.0),
-                &format!("Timing {:+.1} dtk", offset), fid(12.5, 600),
-                pal.fg_a(190));
-            let minus = Rect::from_min_size(Pos2::new(rect.left() + 118.0, y), Vec2::new(44.0, 32.0));
-            if self.pill(ui, minus, "−0,1",
-                pal.fg_a(36), pal.fg(),
-                fid(12.5, 800), "lyr-offset-minus".into()) { act = Some("offset-"); }
-            let plus = Rect::from_min_size(Pos2::new(rect.left() + 168.0, y), Vec2::new(44.0, 32.0));
-            if self.pill(ui, plus, "+0,1",
-                pal.fg_a(36), pal.fg(),
-                fid(12.5, 800), "lyr-offset-plus".into()) { act = Some("offset+"); }
-            let share_r = Rect::from_min_size(Pos2::new(rect.right() - 118.0, y), Vec2::new(118.0, 32.0));
-            if self.pill(ui, share_r, "Bagikan lirik",
-                pal.fg_a(36), pal.fg(),
-                fid(12.5, 700), "lyr-share".into()) { act = Some("share"); }
-        }
-        y += 40.0;
-        {
-            let roman_on = self.store.lyric_romanize;
-            let roman_label = if roman_on { "Romanisasi NYALA" } else { "Romanisasi" };
-            let bw = (text_w(&p, roman_label, fid(12.5, 800)) + 22.0).min(w * 0.48);
-            let br = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(bw, 34.0));
-            if self.pill(ui, br, roman_label,
-                if roman_on { pal.accent } else { pal.fg_a(36) },
-                if roman_on { Color32::BLACK } else { pal.fg() },
-                fid(12.5, 800), "lyr-romanize".into()) { act = Some("romanize"); }
-            let tr_label = match self.store.lyric_translate.as_str() {
-                "id" => if self.lyrics_translate_loading { "Terjemahan ID…" } else { "Terjemahan: Indonesia" },
-                "en" => if self.lyrics_translate_loading { "Terjemahan EN…" } else { "Terjemahan: English" },
-                _ => "Terjemahan: mati",
-            };
-            let br = Rect::from_min_size(Pos2::new(rect.left() + bw + 8.0, y),
-                Vec2::new((rect.right() - rect.left() - bw - 8.0).max(90.0), 34.0));
-            if self.pill(ui, br, tr_label,
-                if self.store.lyric_translate.is_empty() {
-                    pal.fg_a(36)
-                } else { pal.accent },
-                if self.store.lyric_translate.is_empty() { pal.fg() } else { Color32::BLACK },
-                fid(12.5, 700), "lyr-translate".into()) { act = Some("translate"); }
-        }
-        y += 42.0;
-        if !self.lyrics_source.is_empty() {
-            draw_text(&p, Pos2::new(rect.left(), y),
-                &format!("Sumber lirik: {}", self.lyrics_source), fid(11.5, 400),
-                pal.fg_a(150));
-            y += 20.0;
-        }
-        // v3.2.3: "Lirik tidak pas?" — daftar kandidat dari server
-        // (sumber, versi/album, durasi + selisihnya terhadap lagu).
-        {
-            let open = self.lyrics_candidates_open;
-            let label = if open {
-                "Lirik tidak pas? Tutup kandidat".to_string()
-            } else if self.lyrics_candidates.len() > 1 {
-                format!("Lirik tidak pas? {} kandidat lain",
-                    self.lyrics_candidates.len() - 1)
-            } else {
-                "Lirik tidak pas? Pilih kandidat lain".to_string()
-            };
-            let br = Rect::from_min_size(Pos2::new(rect.left(), y),
-                Vec2::new(w, 34.0));
-            if self.pill(ui, br, &label,
-                if open { pal.accent } else { pal.fg_a(36) },
-                if open { Color32::BLACK } else { pal.fg() },
-                fid(12.5, 700), "lyr-not-fit".into()) {
-                self.lyrics_candidates_open = !open;
+            let cy = y + 17.0;
+            let dots_c = Pos2::new(rect.right() - 17.0, cy);
+            let full_c = Pos2::new(dots_c.x - 40.0, cy);
+            let kar_c = Pos2::new(full_c.x - 40.0, cy);
+            // status ringkas di kiri hanya bila ada yang menyala,
+            // agar pengguna tahu tanpa membuka menu.
+            let mut hints: Vec<&str> = Vec::new();
+            if karaoke { hints.push("Karaoke"); }
+            if self.store.lyric_romanize { hints.push("Romanisasi"); }
+            match self.store.lyric_translate.as_str() {
+                "id" => hints.push("Terjemahan ID"),
+                "en" => hints.push("Terjemahan EN"),
+                _ => {}
             }
-            y += 42.0;
+            if !hints.is_empty() {
+                draw_text(&p, Pos2::new(rect.left(), cy - 8.0),
+                    &trunc(&p, &hints.join(" • "), fid(11.5, 600),
+                        kar_c.x - rect.left() - 26.0),
+                    fid(11.5, 600), pal.fg_a(150));
+            }
+            if self.icon_btn(ui, kar_c, 16.0, Ic::Mic,
+                if karaoke { Color32::BLACK } else { pal.fg() },
+                Some(if karaoke { pal.accent } else { pal.fg_a(36) }),
+                "lyr-karaoke".into()) { act = Some("karaoke"); }
+            if self.icon_btn(ui, full_c, 16.0, Ic::Expand, pal.fg(),
+                Some(pal.fg_a(36)), "lyr-fullscreen".into()) {
+                act = Some("fullscreen");
+            }
+            let dots_resp = self.hit(ui,
+                Rect::from_center_size(dots_c, Vec2::splat(34.0)),
+                "lyr-menu".into());
+            let dp = ui.painter().clone();
+            dp.circle_filled(dots_c, 16.0,
+                if self.lyrics_menu { pal.accent } else { pal.fg_a(36) });
+            icon(&dp, Ic::Dots, dots_c, 18.0,
+                if self.lyrics_menu { Color32::BLACK } else { pal.fg() });
+            if dots_resp.clicked() { self.lyrics_menu = !self.lyrics_menu; }
+            if self.lyrics_menu {
+                // menu Pengaturan lirik (layer depan, pola menu aksen)
+                let menu_w = w.min(292.0);
+                let row_h = 40.0;
+                let menu_h = 44.0 + row_h * 6.0 + 30.0 + 10.0;
+                let menu = Rect::from_min_size(
+                    Pos2::new(rect.right() - menu_w, y + 40.0),
+                    Vec2::new(menu_w, menu_h));
+                let layer = egui::LayerId::new(egui::Order::Foreground,
+                    egui::Id::new("lyrics-menu"));
+                let mp = ui.ctx().layer_painter(layer);
+                // bayangan halus + kartu menu
+                rrect(&mp, menu.translate(Vec2::new(0.0, 4.0)), 14.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 90));
+                rrect(&mp, menu, 14.0, pal.panel);
+                rrect_stroke(&mp, menu, 14.0, Stroke::new(1.0, pal.line));
+                draw_text(&mp, Pos2::new(menu.left() + 16.0, menu.top() + 14.0),
+                    "Pengaturan lirik", fid(13.0, 800), pal.fg());
+                if ui.ctx().input(|i| i.pointer.any_click())
+                    && !ui.ctx().input(|i| i.pointer.hover_pos()
+                        .map(|pos| menu.contains(pos)).unwrap_or(false))
+                    && !dots_resp.hovered() {
+                    self.lyrics_menu = false;
+                }
+                let mut my = menu.top() + 44.0;
+                // baris menu generik: ikon + label + nilai kanan
+                macro_rules! menu_row {
+                    ($id:expr, $ic:expr, $label:expr, $value:expr, $on:expr) => {{
+                        let r = Rect::from_min_size(
+                            Pos2::new(menu.left() + 8.0, my),
+                            Vec2::new(menu.width() - 16.0, row_h - 4.0));
+                        let mut lui = ui.new_child(egui::UiBuilder::new()
+                            .layer_id(layer).max_rect(r));
+                        let resp = self.hit(&lui, r, $id.into());
+                        if resp.hovered() { rrect(&mp, r, 9.0, pal.card2); }
+                        icon(&mp, $ic, Pos2::new(r.left() + 20.0, r.center().y),
+                            17.0, if $on { pal.accent } else { pal.fg_a(210) });
+                        draw_text(&mp, Pos2::new(r.left() + 40.0, r.center().y - 9.0),
+                            $label, fid(13.5, 600), pal.fg());
+                        let val: &str = $value;
+                        if !val.is_empty() {
+                            let vw = text_w(&mp, val, fid(12.5, 700));
+                            draw_text(&mp,
+                                Pos2::new(r.right() - 14.0 - vw, r.center().y - 8.0),
+                                val, fid(12.5, 700),
+                                if $on { pal.accent } else { pal.fg_a(170) });
+                        }
+                        my += row_h;
+                        resp.clicked()
+                    }};
+                }
+                if menu_row!("lyr-retry", Ic::Repeat, "Coba lagi", "", false) {
+                    act = Some("retry");
+                    self.lyrics_menu = false;
+                }
+                // Timing: stepper −0,1 / nilai / +0,1 (menu tetap terbuka)
+                {
+                    let r = Rect::from_min_size(
+                        Pos2::new(menu.left() + 8.0, my),
+                        Vec2::new(menu.width() - 16.0, row_h - 4.0));
+                    icon(&mp, Ic::Clock, Pos2::new(r.left() + 20.0, r.center().y),
+                        17.0, pal.fg_a(210));
+                    draw_text(&mp, Pos2::new(r.left() + 40.0, r.center().y - 9.0),
+                        "Timing", fid(13.5, 600), pal.fg());
+                    let val = format!("{:+.1} dtk", offset);
+                    let vw = text_w(&mp, &val, fid(12.5, 700));
+                    let plus_r = Rect::from_min_size(
+                        Pos2::new(r.right() - 48.0, r.center().y - 14.0),
+                        Vec2::new(40.0, 28.0));
+                    let val_x = plus_r.left() - 8.0 - vw;
+                    let minus_r = Rect::from_min_size(
+                        Pos2::new(val_x - 48.0, r.center().y - 14.0),
+                        Vec2::new(40.0, 28.0));
+                    draw_text(&mp, Pos2::new(val_x, r.center().y - 8.0),
+                        &val, fid(12.5, 700), pal.fg_a(190));
+                    let mut lui = ui.new_child(egui::UiBuilder::new()
+                        .layer_id(layer).max_rect(minus_r));
+                    if self.pill(&lui, minus_r, "−0,1", pal.fg_a(36), pal.fg(),
+                        fid(12.0, 800), "lyr-offset-minus".into()) {
+                        act = Some("offset-");
+                    }
+                    let mut lui = ui.new_child(egui::UiBuilder::new()
+                        .layer_id(layer).max_rect(plus_r));
+                    if self.pill(&lui, plus_r, "+0,1", pal.fg_a(36), pal.fg(),
+                        fid(12.0, 800), "lyr-offset-plus".into()) {
+                        act = Some("offset+");
+                    }
+                    my += row_h;
+                }
+                if menu_row!("lyr-share", Ic::Share, "Bagikan lirik", "", false) {
+                    act = Some("share");
+                    self.lyrics_menu = false;
+                }
+                let roman_on = self.store.lyric_romanize;
+                if menu_row!("lyr-romanize", Ic::Note, "Romanisasi",
+                    if roman_on { "NYALA" } else { "mati" }, roman_on) {
+                    act = Some("romanize");
+                }
+                let tr_val = match self.store.lyric_translate.as_str() {
+                    "id" => if self.lyrics_translate_loading {
+                        "Indonesia…"
+                    } else { "Indonesia" },
+                    "en" => if self.lyrics_translate_loading {
+                        "English…"
+                    } else { "English" },
+                    _ => "mati",
+                };
+                let tr_on = !self.store.lyric_translate.is_empty();
+                if menu_row!("lyr-translate", Ic::Library, "Terjemahan",
+                    tr_val, tr_on) {
+                    act = Some("translate");
+                }
+                let cand_label = if self.lyrics_candidates.len() > 1 {
+                    format!("{} kandidat", self.lyrics_candidates.len() - 1)
+                } else { String::new() };
+                if menu_row!("lyr-not-fit", Ic::Search, "Lirik tidak pas?",
+                    &cand_label, self.lyrics_candidates_open) {
+                    self.lyrics_candidates_open =
+                        !self.lyrics_candidates_open;
+                    self.lyrics_menu = false;
+                }
+                // sumber lirik: info kecil di kaki menu
+                if !self.lyrics_source.is_empty() {
+                    draw_text(&mp,
+                        Pos2::new(menu.left() + 16.0, my + 6.0),
+                        &trunc(&mp,
+                            &format!("Sumber lirik: {}", self.lyrics_source),
+                            fid(11.5, 400), menu.width() - 32.0),
+                        fid(11.5, 400), pal.fg_a(150));
+                }
+            }
+        }
+        y += 42.0;
+        // panel kandidat (dibuka dari menu titik tiga)
+        {
             if self.lyrics_candidates_open {
+                // kepala panel ringkas + tombol tutup
+                draw_text(&p, Pos2::new(rect.left(), y + 5.0),
+                    "Pilih lirik lain", fid(13.0, 800), pal.fg());
+                if self.icon_btn(ui, Pos2::new(rect.right() - 14.0, y + 14.0),
+                    13.0, Ic::X, pal.fg_a(210), Some(pal.fg_a(36)),
+                    "lyr-cand-close".into()) {
+                    self.lyrics_candidates_open = false;
+                }
+                y += 34.0;
                 let cands = self.lyrics_candidates.clone();
                 let selected = self.lyrics_selected;
                 let chosen = cur.as_ref()
@@ -7680,6 +7786,7 @@ impl App {
         if let Some(i) = cand_act {
             self.choose_lyric_candidate(i);
         }
+        let cur_retry = cur.clone();
         let content = Rect::from_min_max(Pos2::new(rect.left(), y), rect.max);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
         child.set_clip_rect(content);
@@ -7781,12 +7888,17 @@ impl App {
                     }
                 }
             } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::hover());
                 draw_text(&p, Pos2::new(r.left(), r.top()), "Lirik belum ditemukan untuk lagu ini.",
                     fid(14.5, 600), pal.fg_a(190));
-                draw_text(&p, Pos2::new(r.left(), r.top() + 26.0),
-                    "Ketuk \"Coba lagi\" di atas.", fid(13.0, 400),
-                    pal.fg_a(150));
+                let br = Rect::from_min_size(Pos2::new(r.left(), r.top() + 34.0),
+                    Vec2::new(116.0, 36.0));
+                if self.pill(ui, br, "Coba lagi", pal.accent, Color32::BLACK,
+                    fid(13.0, 800), "lyr-retry-empty".into()) {
+                    if let Some(c) = cur_retry.clone() {
+                        self.fetch_lyrics(&c, true);
+                    }
+                }
             }
             ui.add_space(40.0);
         });

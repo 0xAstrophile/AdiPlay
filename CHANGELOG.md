@@ -4,6 +4,18 @@ All notable changes to AdiPlay are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.4] - 2026-12-25
+
+### Changed
+
+- **Clean lyrics panel** — the lyrics tab now shows one compact icon
+  row (karaoke, full screen, three-dot menu) so the lyrics stay in
+  focus. Retry, timing offset, share, romanization, translation,
+  source, and the "Lyrics not right?" candidate picker moved into the
+  single **Lyrics settings** menu. Every control keeps working; active
+  karaoke/romanization/translation states show as a small hint, and the
+  empty-lyrics state keeps a direct Retry button.
+
 ## [3.2.3] - 2026-12-25
 
 ### Added
