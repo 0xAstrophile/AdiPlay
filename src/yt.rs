@@ -1486,23 +1486,7 @@ fn route_next(query: &[(String, String)]) -> Result<Value, String> {
         m.insert("selected".into(), json!(truthy(p.get("selected"))));
         queue.push(Value::Object(m));
     }
-    let mut lyrics_browse_id: Option<String> = None;
-    let mut related_browse_id: Option<String> = None;
-    for tab in all_of(&d, "tabRenderer") {
-        let id = s_of(
-            tab.get("endpoint")
-                .and_then(|e| e.get("browseEndpoint"))
-                .and_then(|b| b.get("browseId")),
-        );
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            if id.starts_with("MPLYt") {
-                lyrics_browse_id = Some(id.to_string());
-            }
-            if id.starts_with("MPTRt") {
-                related_browse_id = Some(id.to_string());
-            }
-        }
-    }
+    let (lyrics_browse_id, related_browse_id) = extract_tab_browse_ids(&d);
     Ok(json!({
         "queue": queue,
         "lyricsBrowseId": lyrics_browse_id,
@@ -2401,18 +2385,7 @@ fn dash_split(t: &str) -> Option<(String, String)> {
 }
 
 fn fetch_lyrics_payload(title: &str, artist: &str, duration: f64, browse_id: &str) -> Value {
-    let ct = clean_title(title);
-    let pa = primary_artist(artist);
-    let mut t_use = if ct.is_empty() { title.to_string() } else { ct };
-    let mut a_use = if pa.is_empty() { artist.to_string() } else { pa.clone() };
-    if let Some((d1, d2)) = dash_split(&t_use.clone()) {
-        if a_use.is_empty() || sim_score(&d1, &a_use) >= 0.45 {
-            if a_use.is_empty() {
-                a_use = d1;
-            }
-            t_use = d2;
-        }
-    }
+    let (t_use, a_use, pa) = lyrics_terms(title, artist);
 
     let mut synced: Option<String> = None;
     let mut plain: Option<String> = None;
@@ -2421,23 +2394,7 @@ fn fetch_lyrics_payload(title: &str, artist: &str, duration: f64, browse_id: &st
     // 1+2) YTM lyrics and LRCLIB exact race in parallel.
     let third = !title.is_empty() && title != t_use;
     let (ytm_plain, hit1, hit2, hit3) = std::thread::scope(|scope| {
-        let ytm_h = scope.spawn(|| {
-            if browse_id.is_empty() {
-                return None;
-            }
-            let url = format!("{}/browse?prettyPrint=false", YTM);
-            let body = json!({"context": context(), "browseId": browse_id});
-            let headers: [(&str, &str); 4] = [
-                ("Content-Type", "application/json"),
-                ("Origin", "https://music.youtube.com"),
-                ("Referer", "https://music.youtube.com/"),
-                ("User-Agent", UA),
-            ];
-            match post_json(&url, &headers, &body, 4500) {
-                Ok(r) if r.ok() => r.json().ok().and_then(|d| extract_ytm_lyrics(&d)),
-                _ => None,
-            }
-        });
+        let ytm_h = scope.spawn(|| ytm_plain(browse_id));
         let h1 = scope.spawn(|| lrclib_get(&t_use, &a_use, duration));
         let h2 = scope.spawn(|| lrclib_get(&t_use, &a_use, 0.0));
         let h3 = scope.spawn(|| {
@@ -2549,44 +2506,1300 @@ fn fetch_lyrics_payload(title: &str, artist: &str, duration: f64, browse_id: &st
     json!({"synced": synced, "plain": plain, "source": source})
 }
 
+/* ---------------- lirik berlapis v3.2.3 (layered) ----------------
+   Jalur lama (fetch_lyrics_payload) utuh sebagai fallback & hasil
+   layered=0. Jalur berlapis: LRCLIB hemat (exact + maks 1 search),
+   YTM plain via lyricsBrowseId yang benar-benar dipakai (param
+   browseId/lyricsBrowseId, atau diturunkan dari videoId lewat /next),
+   caption manual YouTube hanya bila kosong / versi live-remix-cover-
+   sped-up-dll / risiko durasi kandidat terbaik > 8 dtk, lalu fallback
+   lama NetEase -> Textyl -> lyrics.ovh, terakhir caption otomatis
+   terfilter. Setiap kandidat dinilai (versi/durasi/album), yang
+   mustahil ditolak, dan dilaporkan di `candidates[]`. */
+
+fn layered_enabled(query_val: Option<&str>, env_val: Option<&str>) -> bool {
+    fn parse(v: &str) -> Option<bool> {
+        match v.trim().to_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => Some(false),
+            "1" | "true" | "on" | "yes" => Some(true),
+            _ => None,
+        }
+    }
+    if let Some(b) = query_val.and_then(parse) {
+        return b;
+    }
+    if let Some(b) = env_val.and_then(parse) {
+        return b;
+    }
+    true
+}
+
+fn should_cache_lyrics(v: &Value) -> bool {
+    // Hasil kosong tidak di-cache: retry berikutnya harus benar-benar
+    // mencoba lagi, bukan membaca kekosongan lama.
+    truthy(v.get("synced")) || truthy(v.get("plain"))
+}
+
+/// Versi rekaman dari judul/album. "live"/"cover" hanya bila pola
+/// penanda versi, supaya judul asli seperti "Live Forever" tidak
+/// salah dikira versi live.
+fn version_of(title: &str, album: &str) -> &'static str {
+    let raw = format!("{} {}", title, album).to_lowercase();
+    let n = norm(&raw);
+    let word = |w: &str| n.split(' ').any(|x| x == w);
+    if n.contains("sped up") || n.contains("speed up") || word("spedup") {
+        return "sped-up";
+    }
+    if word("slowed") || n.contains("slow reverb") {
+        return "slowed";
+    }
+    if word("remix") || word("rmx") {
+        return "remix";
+    }
+    if ["(live", "[live", "- live", "live version", "live at ", "live session",
+        "live performance", "live recording", "live in ", "ao vivo", "en vivo",
+        " live #", " live |", "| live", " live -", "live show", "live concert"]
+        .iter().any(|p| raw.contains(p))
+    {
+        return "live";
+    }
+    if ["(cover", "[cover", "- cover", "cover by", "cover version", "cover song"]
+        .iter().any(|p| raw.contains(p))
+    {
+        return "cover";
+    }
+    if word("acoustic") || word("akustik") {
+        return "acoustic";
+    }
+    if word("instrumental") || word("karaoke") {
+        return "instrumental";
+    }
+    if word("remaster") || word("remastered") {
+        return "remaster";
+    }
+    "original"
+}
+
+fn special_version(v: &str) -> bool {
+    matches!(v, "live" | "remix" | "cover" | "sped-up" | "slowed" | "acoustic")
+}
+
+fn versions_compatible(req: &str, cand: &str) -> bool {
+    req == cand
+        || cand == "unknown"
+        || (matches!(req, "original" | "remaster") && matches!(cand, "original" | "remaster"))
+}
+
+/// Caption manual hanya bila: belum ada synced, versi khusus, atau
+/// kandidat synced terbaik beda durasinya > 8 detik (risiko timing).
+fn caption_trigger(req_version: &str, has_synced: bool, best_diff: Option<f64>) -> bool {
+    if special_version(req_version) {
+        return true;
+    }
+    if !has_synced {
+        return true;
+    }
+    best_diff.map(|d| d > 8.0).unwrap_or(false)
+}
+
+#[derive(Clone, Debug)]
+struct LyricReq {
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    version: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct Cand {
+    source: String,
+    id: String,
+    version: &'static str,
+    duration_diff: Option<f64>,
+    synced: Option<String>,
+    plain: Option<String>,
+    score: f64,
+    title_sim: f64,
+    rejected: Option<String>,
+    note: Option<String>,
+    fingerprint: String,
+}
+
+fn fingerprint_of(source: &str, id: &str, text: &str) -> String {
+    // FNV-1a 64: stabil antar-request, cukup untuk kunci offset.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let head: String = norm(text).chars().take(240).collect();
+    for b in format!("{}|{}|{}", source, id, head).bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn lrc_last_time(synced: &str) -> Option<f64> {
+    parse_lrc_lines(synced, 0.0)
+        .iter()
+        .filter_map(|l| l.get("t").and_then(|t| t.as_f64()))
+        .fold(None, |acc: Option<f64>, t| Some(acc.map(|a| a.max(t)).unwrap_or(t)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cand(
+    req: &LyricReq,
+    source: &str,
+    id: &str,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_album: &str,
+    cand_duration: Option<f64>,
+    mut synced: Option<String>,
+    plain: Option<String>,
+    version_override: Option<&'static str>,
+    bonus: f64,
+) -> Cand {
+    let version = version_override.unwrap_or_else(|| version_of(cand_title, cand_album));
+    let title_sim = if cand_title.is_empty() || req.title.is_empty() {
+        0.5
+    } else {
+        sim_score(&clean_title(cand_title), &req.title)
+    };
+    let artist_sim = if cand_artist.is_empty() || req.artist.is_empty() {
+        0.5
+    } else {
+        sim_score(cand_artist, &req.artist)
+    };
+    let duration_diff = match (req.duration > 0.0, cand_duration) {
+        (true, Some(d)) if d > 0.0 => Some((d - req.duration).abs()),
+        _ => None,
+    };
+    let mut rejected: Option<String> = None;
+    let mut note: Option<String> = None;
+    let mut score = title_sim * 2.0 + artist_sim + bonus;
+
+    if synced.is_none() && plain.is_none() {
+        rejected = Some("kosong".into());
+    }
+    if version == "instrumental" && req.version != "instrumental" {
+        rejected = Some("instrumental".into());
+    }
+    if title_sim < 0.45 {
+        rejected = Some("judul tidak cocok".into());
+    }
+    if !cand_artist.is_empty() && !req.artist.is_empty() && artist_sim < 0.3 && title_sim < 0.9 {
+        rejected = Some("artis tidak cocok".into());
+    }
+    // Album: penambah/pengurang skor, bukan penolak tunggal (single &
+    // kompilasi sah berbeda album), kecuali judulnya pun lemah.
+    if !req.album.is_empty() && !cand_album.is_empty() {
+        let a_sim = sim_score(cand_album, &req.album);
+        if a_sim >= 0.6 {
+            score += 0.5;
+        } else if a_sim < 0.3 {
+            score -= 0.4;
+            if title_sim < 0.6 {
+                rejected = Some("album+judul tidak cocok".into());
+            }
+        }
+    }
+    if let Some(diff) = duration_diff {
+        let same_special = req.version == version && special_version(req.version);
+        if diff > 45.0 || (diff > 30.0 && !same_special) {
+            rejected = Some("durasi mustahil".into());
+        } else if diff <= 2.0 {
+            score += 1.2;
+        } else if diff <= 5.0 {
+            score += 0.6;
+        } else if diff <= 8.0 {
+            score += 0.3;
+        } else if diff > 20.0 {
+            score -= 1.5;
+        } else {
+            score -= 0.8;
+        }
+    }
+    if versions_compatible(req.version, version) {
+        if special_version(req.version) && req.version == version {
+            score += 0.6;
+        }
+    } else {
+        score -= 0.8;
+        // Timing versi lain tidak bisa dipercaya: sped/slowed selalu,
+        // live/remix/cover/acoustic bila durasi beda >8 / tak diketahui.
+        // Teks plain-nya masih boleh dipakai.
+        let timing_bad = matches!(version, "sped-up" | "slowed")
+            || matches!(req.version, "sped-up" | "slowed")
+            || duration_diff.map(|d| d > 8.0).unwrap_or(true);
+        if timing_bad && synced.is_some() {
+            synced = None;
+            note = Some("synced versi lain dibuang".into());
+        }
+    }
+    if let Some(s) = &synced {
+        if req.duration > 0.0 {
+            if let Some(last) = lrc_last_time(s) {
+                if last > req.duration + 20.0 {
+                    synced = None;
+                    note = Some("timing melewati durasi".into());
+                } else if req.duration > 60.0 && last < req.duration * 0.25 {
+                    synced = None;
+                    note = Some("timing terlalu pendek".into());
+                }
+            }
+        }
+    }
+    if synced.is_some() {
+        score += 0.8;
+    }
+    if rejected.is_none() && synced.is_none() && plain.is_none() {
+        rejected = Some(note.clone().unwrap_or_else(|| "tidak ada lirik usable".into()));
+    }
+    let fp_text = synced.clone().or_else(|| plain.clone()).unwrap_or_default();
+    Cand {
+        source: source.to_string(),
+        id: id.to_string(),
+        version,
+        duration_diff,
+        fingerprint: fingerprint_of(
+            source,
+            &format!("{}|{}|{}", id, norm(cand_title), norm(cand_artist)),
+            &fp_text,
+        ),
+        synced,
+        plain,
+        score,
+        title_sim,
+        rejected,
+        note,
+    }
+}
+
+fn cand_usable(c: &Cand) -> bool {
+    c.rejected.is_none() && (c.score >= 1.4 || (c.title_sim >= 0.85 && c.score >= 0.95))
+}
+
+fn best_cand_idx(cands: &[Cand], want_synced: bool) -> Option<usize> {
+    cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            cand_usable(c) && if want_synced { c.synced.is_some() } else { c.plain.is_some() }
+        })
+        .max_by(|(_, a), (_, b)| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+}
+
+/* ----- LRCLIB hemat: exact + maks 1 search, 429 retry sekali berjeda ----- */
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ExactState {
+    GoodSynced,
+    WeakSynced,
+    PlainOnly,
+    Miss,
+}
+
+fn lrclib_search_needed(state: ExactState) -> bool {
+    state != ExactState::GoodSynced
+}
+
+fn lrclib_request_budget(state: ExactState) -> usize {
+    // Normal: 1 (exact bagus) atau 2 (exact + search). Retry 429 adalah
+    // pengulangan request yang sama, bukan request logis baru.
+    if lrclib_search_needed(state) { 2 } else { 1 }
+}
+
+fn retry_delay_ms(status: u16, retry_after: Option<&str>) -> Option<u64> {
+    if status != 429 {
+        return None;
+    }
+    let secs = retry_after.and_then(|s| s.trim().parse::<f64>().ok());
+    Some(match secs {
+        Some(s) if s > 0.0 => ((s * 1000.0) as u64).clamp(300, 2000),
+        _ => 700,
+    })
+}
+
+fn lrclib_request(url: &str) -> Option<Value> {
+    for attempt in 0..2 {
+        match get(url, &[("User-Agent", "AdiPlay/1.0")], 4000) {
+            Ok(r) if r.ok() => return r.json().ok(),
+            Ok(r) => {
+                if attempt == 0 {
+                    if let Some(ms) = retry_delay_ms(r.status, r.header("retry-after")) {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn lrclib_cand(req: &LyricReq, j: &Value) -> Option<Cand> {
+    if truthy(j.get("instrumental")) {
+        return None;
+    }
+    let synced = s_of(j.get("syncedLyrics")).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let plain = s_of(j.get("plainLyrics")).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    if synced.is_none() && plain.is_none() {
+        return None;
+    }
+    let title = s_of(j.get("trackName")).filter(|s| !s.is_empty())
+        .or_else(|| s_of(j.get("name"))).unwrap_or("");
+    let id = j.get("id").map(js_string).filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("lrclib:{}:{}", norm(title), norm(s_of(j.get("artistName")).unwrap_or(""))));
+    let dur = js_number(j.get("duration"));
+    Some(evaluate_cand(
+        req, "LRCLIB", &id, title,
+        s_of(j.get("artistName")).unwrap_or(""),
+        s_of(j.get("albumName")).unwrap_or(""),
+        if dur > 0.0 { Some(dur) } else { None },
+        synced, plain, None, 0.0,
+    ))
+}
+
+fn lrclib_exact_layered(req: &LyricReq, t_use: &str, a_use: &str) -> Option<Cand> {
+    let mut url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        enc(t_use), enc(a_use)
+    );
+    if !req.album.is_empty() {
+        url.push_str(&format!("&album_name={}", enc(&req.album)));
+    }
+    if req.duration > 0.0 {
+        url.push_str(&format!("&duration={}", req.duration.round() as i64));
+    }
+    lrclib_request(&url).and_then(|j| lrclib_cand(req, &j))
+}
+
+fn lrclib_search_layered(req: &LyricReq, t_use: &str, a_use: &str) -> Vec<Cand> {
+    let url = format!(
+        "https://lrclib.net/api/search?track_name={}&artist_name={}",
+        enc(t_use), enc(a_use)
+    );
+    match lrclib_request(&url) {
+        Some(Value::Array(a)) => a.iter().take(12).filter_map(|j| lrclib_cand(req, j)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn exact_state(req_version: &str, c: Option<&Cand>) -> ExactState {
+    match c {
+        None => ExactState::Miss,
+        Some(c) if c.synced.is_some() && cand_usable(c)
+            && c.duration_diff.map(|d| d <= 8.0).unwrap_or(true)
+            && versions_compatible(req_version, c.version) =>
+        {
+            ExactState::GoodSynced
+        }
+        Some(c) if c.synced.is_some() => ExactState::WeakSynced,
+        Some(_) => ExactState::PlainOnly,
+    }
+}
+
+/* ----- lyricsBrowseId benar-benar dipakai ----- */
+
+fn extract_tab_browse_ids(d: &Value) -> (Option<String>, Option<String>) {
+    let mut lyrics = None;
+    let mut related = None;
+    for tab in all_of(d, "tabRenderer") {
+        let id = s_of(
+            tab.get("endpoint")
+                .and_then(|e| e.get("browseEndpoint"))
+                .and_then(|b| b.get("browseId")),
+        );
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            if id.starts_with("MPLYt") {
+                lyrics = Some(id.to_string());
+            }
+            if id.starts_with("MPTRt") {
+                related = Some(id.to_string());
+            }
+        }
+    }
+    (lyrics, related)
+}
+
+fn browse_param(query: &[(String, String)]) -> &str {
+    // UI lama tidak mengirim apa-apa; terima dua nama param.
+    qget(query, "browseId")
+        .filter(|s| !s.is_empty())
+        .or_else(|| qget(query, "lyricsBrowseId").filter(|s| !s.is_empty()))
+        .unwrap_or("")
+}
+
+fn lyrics_browse_cache() -> &'static Mutex<Cache<String>> {
+    static C: OnceLock<Mutex<Cache<String>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Cache::new()))
+}
+
+fn resolve_lyrics_browse_id(param: &str, video_id: &str) -> String {
+    if !param.is_empty() {
+        return param.to_string();
+    }
+    if video_id.is_empty() {
+        return String::new();
+    }
+    if let Some(hit) = lyrics_browse_cache().lock().unwrap().fresh(video_id) {
+        return hit;
+    }
+    let body = json!({
+        "videoId": video_id,
+        "playlistId": format!("RDAMVM{}", video_id),
+        "isAudioOnly": true,
+        "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        "watchEndpointMusicSupportedConfigs":
+            {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}},
+    });
+    let found = yt("next", body)
+        .ok()
+        .and_then(|d| extract_tab_browse_ids(&d).0)
+        .unwrap_or_default();
+    if !found.is_empty() {
+        lyrics_browse_cache()
+            .lock().unwrap()
+            .put(video_id, found.clone(), Duration::from_secs(6 * 3600), 200);
+    }
+    found
+}
+
+fn ytm_plain(browse_id: &str) -> Option<String> {
+    if browse_id.is_empty() {
+        return None;
+    }
+    let url = format!("{}/browse?prettyPrint=false", YTM);
+    let body = json!({"context": context(), "browseId": browse_id});
+    let headers: [(&str, &str); 4] = [
+        ("Content-Type", "application/json"),
+        ("Origin", "https://music.youtube.com"),
+        ("Referer", "https://music.youtube.com/"),
+        ("User-Agent", UA),
+    ];
+    match post_json(&url, &headers, &body, 4500) {
+        Ok(r) if r.ok() => r.json().ok().and_then(|d| extract_ytm_lyrics(&d)),
+        _ => None,
+    }
+}
+
+/* ----- caption YouTube (manual & otomatis) ----- */
+
+#[derive(Clone, Debug)]
+struct CapTrack {
+    base_url: String,
+    lang: String,
+    auto: bool,
+}
+
+fn parse_caption_tracks(player: &Value) -> Vec<CapTrack> {
+    let mut out = Vec::new();
+    for arr in all_of(player, "captionTracks") {
+        if let Some(tracks) = arr.as_array() {
+            for t in tracks {
+                if let Some(url) = s_of(t.get("baseUrl")).filter(|s| !s.is_empty()) {
+                    out.push(CapTrack {
+                        base_url: url.to_string(),
+                        lang: s_of(t.get("languageCode")).unwrap_or("").to_string(),
+                        auto: s_of(t.get("kind")) == Some("asr"),
+                    });
+                }
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn yt_caption_tracks(video_id: &str) -> Vec<CapTrack> {
+    if video_id.is_empty() {
+        return Vec::new();
+    }
+    // ANDROID_VR: client yang terbukti mengembalikan captionTracks
+    // tanpa login (WEB/WEB_REMIX sering UNPLAYABLE/LOGIN_REQUIRED).
+    // WEB_REMIX tetap dicoba sebagai cadangan.
+    let attempts: [(&str, Value, &str); 2] = [
+        (
+            "https://www.youtube.com",
+            json!({"client": {
+                "clientName": "ANDROID_VR", "clientVersion": "1.60.19",
+                "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                "androidSdkVersion": 32, "hl": "en", "gl": "US",
+            }}),
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        ),
+        (
+            "https://music.youtube.com",
+            json!({"client": {
+                "clientName": "WEB_REMIX", "clientVersion": "1.20240101.00.00",
+                "hl": "id", "gl": "ID",
+            }}),
+            UA,
+        ),
+    ];
+    for (host, context, ua) in attempts {
+        let body = json!({
+            "context": context,
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let url = format!("{}/youtubei/v1/player?prettyPrint=false", host);
+        let headers: [(&str, &str); 4] = [
+            ("Content-Type", "application/json"),
+            ("Origin", host),
+            ("Referer", host),
+            ("User-Agent", ua),
+        ];
+        if let Ok(r) = post_json(&url, &headers, &body, 4500) {
+            if r.ok() {
+                if let Ok(d) = r.json() {
+                    let tracks = parse_caption_tracks(&d);
+                    if !tracks.is_empty() {
+                        return tracks;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn caption_json3_url(base_url: &str) -> String {
+    if let Some(pos) = base_url.find("fmt=") {
+        let rest = &base_url[pos + 4..];
+        let end = rest.find('&').map(|i| pos + 4 + i).unwrap_or(base_url.len());
+        format!("{}json3{}", &base_url[..pos + 4], &base_url[end..])
+    } else {
+        let sep = if base_url.contains('?') { "&" } else { "?" };
+        format!("{}{}fmt=json3", base_url, sep)
+    }
+}
+
+fn guess_lang(text: &str) -> Option<&'static str> {
+    for c in text.chars() {
+        match c {
+            '\u{ac00}'..='\u{d7af}' => return Some("ko"),
+            '\u{3040}'..='\u{30ff}' => return Some("ja"),
+            '\u{4e00}'..='\u{9fff}' => return Some("zh"),
+            '\u{0600}'..='\u{06ff}' => return Some("ar"),
+            '\u{0400}'..='\u{04ff}' => return Some("ru"),
+            '\u{0900}'..='\u{097f}' => return Some("hi"),
+            '\u{0e00}'..='\u{0e7f}' => return Some("th"),
+            _ => {}
+        }
+    }
+    let n = norm(text);
+    let words: HashSet<&str> = n.split(' ').collect();
+    let id_hits = ["yang", "dan", "aku", "kau", "tak", "tidak", "ini", "itu", "dengan",
+        "untuk", "cinta", "hati", "di", "ke", "dari", "akan", "sudah", "lagi", "sayang"]
+        .iter().filter(|w| words.contains(**w)).count();
+    let en_hits = ["the", "and", "you", "love", "me", "my", "to", "of", "i", "in",
+        "your", "heart", "baby", "tonight", "never", "all", "is", "on"]
+        .iter().filter(|w| words.contains(**w)).count();
+    if id_hits >= 2 && id_hits > en_hits {
+        Some("id")
+    } else if en_hits >= 2 && en_hits > id_hits {
+        Some("en")
+    } else {
+        None
+    }
+}
+
+fn caption_lang_rank(lang: &str, guess: Option<&str>) -> i32 {
+    let base = lang.split('-').next().unwrap_or(lang);
+    if Some(base) == guess {
+        return 0;
+    }
+    match base {
+        "id" => 1,
+        "en" => 2,
+        "ms" => 3,
+        _ => 4,
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace('\n', " ")
+}
+
+fn is_music_marker(text: &str) -> bool {
+    let t = text.trim().trim_matches('♪').trim();
+    if t.is_empty() {
+        return true;
+    }
+    let inner = t
+        .strip_prefix('[').and_then(|x| x.strip_suffix(']'))
+        .or_else(|| t.strip_prefix('(').and_then(|x| x.strip_suffix(')')));
+    match inner {
+        Some(inner) => {
+            let n = norm(inner);
+            ["music", "musik", "applause", "tepuk tangan", "instrumental", "intro",
+             "outro", "laughter", "tawa", "cheering", "sorakan"]
+                .iter().any(|m| n == *m || n.starts_with(&format!("{} ", m)))
+        }
+        None => false,
+    }
+}
+
+struct CaptionOut {
+    synced: String,
+    plain: String,
+    lines: usize,
+    coverage: f64,
+}
+
+/// Filter caption: bahasa, jumlah & mutu baris, cakupan durasi, [Music].
+/// `events` = array json3 YouTube. None = tidak layak jadi lirik.
+fn process_caption_events(
+    events: &Value,
+    auto: bool,
+    lang: &str,
+    duration: f64,
+    plain_ref: Option<&str>,
+) -> Option<CaptionOut> {
+    let arr = events.as_array()?;
+    let mut raw: Vec<(f64, String)> = Vec::new();
+    let mut markers = 0usize;
+    let mut total_text = 0usize;
+    for ev in arr {
+        let Some(segs) = ev.get("segs").and_then(|s| s.as_array()) else { continue };
+        let text: String = segs
+            .iter()
+            .map(|s| s_of(s.get("utf8")).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("");
+        let text = decode_entities(&text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        total_text += 1;
+        if is_music_marker(&text) {
+            markers += 1;
+            continue;
+        }
+        // buang penanda bracket di awal baris, mis. "[Chorus] ..."
+        let text = if text.starts_with('[') {
+            match text.find(']') {
+                Some(i) => text[i + 1..].trim().to_string(),
+                None => text,
+            }
+        } else {
+            text
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let t = js_number(ev.get("tStartMs")) / 1000.0;
+        raw.push((t, text));
+    }
+    if total_text == 0 {
+        return None;
+    }
+    let marker_ratio = markers as f64 / total_text as f64;
+    if marker_ratio > if auto { 0.3 } else { 0.5 } {
+        return None;
+    }
+    // ASR rolling: baris berikutnya sering mengulang + melanjutkan.
+    let mut lines: Vec<(f64, String)> = Vec::new();
+    for (t, text) in raw {
+        if let Some(last) = lines.last_mut() {
+            if last.1 == text {
+                continue;
+            }
+            if text.starts_with(&last.1) && text.len() > last.1.len() {
+                last.1 = text;
+                continue;
+            }
+            if last.1.starts_with(&text) {
+                continue;
+            }
+        }
+        lines.push((t, text));
+    }
+    let min_lines = if auto { 8 } else { 4 };
+    if lines.len() < min_lines {
+        return None;
+    }
+    let avg_chars = lines.iter().map(|(_, l)| l.chars().count()).sum::<usize>() as f64
+        / lines.len() as f64;
+    if avg_chars < if auto { 6.0 } else { 4.0 } {
+        return None;
+    }
+    if auto {
+        let uniq: HashSet<String> = lines.iter().map(|(_, l)| norm(l)).collect();
+        if (uniq.len() as f64) < lines.len() as f64 * 0.4 {
+            return None;
+        }
+    }
+    let first = lines.first().map(|l| l.0).unwrap_or(0.0);
+    let last = lines.last().map(|l| l.0).unwrap_or(0.0);
+    let coverage = if duration > 0.0 { (last / duration).min(1.0) } else { 1.0 };
+    if duration > 0.0 {
+        if coverage < if auto { 0.45 } else { 0.3 } {
+            return None;
+        }
+        if auto && first > 45.0f64.max(duration * 0.35) {
+            return None;
+        }
+    }
+    // Bahasa: otomatis harus id/en/ms atau cocok tebakan dari plain/judul,
+    // kecuali isi caption terbukti tumpang-tindih kuat dengan plain.
+    let overlap = plain_ref.filter(|p| !p.is_empty()).map(|p| {
+        let plain_tokens: HashSet<String> =
+            norm(p).split(' ').filter(|w| w.len() > 2).map(|w| w.to_string()).collect();
+        let cap_tokens: HashSet<String> = lines
+            .iter()
+            .flat_map(|(_, l)| norm(l).split(' ').filter(|w| w.len() > 2).map(|w| w.to_string()).collect::<Vec<_>>())
+            .collect();
+        if cap_tokens.is_empty() {
+            0.0
+        } else {
+            cap_tokens.iter().filter(|w| plain_tokens.contains(*w)).count() as f64
+                / cap_tokens.len() as f64
+        }
+    });
+    if auto {
+        let base = lang.split('-').next().unwrap_or(lang);
+        let guess = plain_ref.and_then(guess_lang);
+        let lang_ok = matches!(base, "id" | "en" | "ms") || Some(base) == guess;
+        if !lang_ok && overlap.map(|o| o < 0.5).unwrap_or(true) {
+            return None;
+        }
+        if let Some(o) = overlap {
+            if o < 0.3 {
+                return None;
+            }
+        }
+    }
+    let synced = lines
+        .iter()
+        .map(|(t, l)| format!("[{:02}:{:05.2}]{}", (t / 60.0).floor() as i64, t % 60.0, l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let plain = lines.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>().join("\n");
+    Some(CaptionOut { synced, plain, lines: lines.len(), coverage })
+}
+
+fn fetch_caption_cand(
+    req: &LyricReq,
+    video_id: &str,
+    tracks: &[CapTrack],
+    auto: bool,
+    plain_ref: Option<&str>,
+    bonus: f64,
+) -> Option<Cand> {
+    let guess = plain_ref.and_then(guess_lang).or_else(|| guess_lang(&req.title));
+    let mut mine: Vec<&CapTrack> = tracks.iter().filter(|t| t.auto == auto).collect();
+    mine.sort_by_key(|t| caption_lang_rank(&t.lang, guess));
+    for track in mine.into_iter().take(2) {
+        // baseUrl sudah membawa fmt=srv3 bertanda tangan; nilai fmt
+        // harus diganti, bukan ditambah (param pertama yang menang).
+        let url = caption_json3_url(&track.base_url);
+        let Ok(r) = get(&url, &[("User-Agent", UA)], 4500) else { continue };
+        if !r.ok() {
+            continue;
+        }
+        let Ok(j) = r.json() else { continue };
+        let Some(events) = j.get("events") else { continue };
+        if let Some(out) = process_caption_events(events, auto, &track.lang, req.duration, plain_ref) {
+            let source = if auto { "YouTube Caption (auto)" } else { "YouTube Caption" };
+            let id = format!(
+                "yt-caption:{}:{}:{}",
+                video_id, track.lang, if auto { "asr" } else { "manual" }
+            );
+            let mut cand = evaluate_cand(
+                req, source, &id, &req.title, &req.artist, &req.album,
+                if req.duration > 0.0 { Some(req.duration) } else { None },
+                Some(out.synced), Some(out.plain), Some(req.version), bonus,
+            );
+            cand.note = Some(format!("{} baris, cakupan {:.0}%", out.lines, out.coverage * 100.0));
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/* ----- NetEase dengan metadata (jalur lama tetap apa adanya) ----- */
+
+fn netease_candidate(req: &LyricReq, t_use: &str, a_use: &str) -> Option<Cand> {
+    let q = format!("{} {}", t_use, a_use).trim().to_string();
+    if q.is_empty() {
+        return None;
+    }
+    let headers: [(&str, &str); 2] = [("User-Agent", "Mozilla/5.0"), ("Referer", "https://music.163.com/")];
+    let url = format!("https://music.163.com/api/search/get/web?s={}&type=1&limit=8", enc(&q));
+    let r = get(&url, &headers, 4500).ok()?;
+    if !r.ok() {
+        return None;
+    }
+    let j = r.json().ok()?;
+    let songs = j.get("result").and_then(|x| x.get("songs")).and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut best: Option<(f64, Value, String, String, Option<f64>)> = None;
+    for song in &songs {
+        let an = song.get("artists").and_then(|a| a.as_array())
+            .map(|arr| arr.iter().map(|a| s_of(a.get("name")).unwrap_or("")).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let album = s_of(song.get("album").and_then(|a| a.get("name"))).unwrap_or("").to_string();
+        let dur_ms = js_number(song.get("duration"));
+        let dur = if dur_ms > 0.0 { Some(dur_ms / 1000.0) } else { None };
+        let probe = evaluate_cand(
+            req, "NetEase", "probe", s_of(song.get("name")).unwrap_or(""), &an, &album,
+            dur, Some(String::new()), None, None, 0.0,
+        );
+        if probe.rejected.is_some() {
+            continue;
+        }
+        if best.as_ref().map(|(s, ..)| probe.score > *s).unwrap_or(true) {
+            best = Some((probe.score, song.clone(), an, album, dur));
+        }
+    }
+    let (_, song, an, album, dur) = best?;
+    let id = song.get("id").map(js_string).unwrap_or_default();
+    let url = format!("https://music.163.com/api/song/lyric?id={}&lv=1&kv=1&tv=-1", enc(&id));
+    let lr = get(&url, &headers, 4500).ok()?;
+    if !lr.ok() {
+        return None;
+    }
+    let l = lr.json().ok()?;
+    let raw = s_of(l.get("lrc").and_then(|x| x.get("lyric"))).unwrap_or("").to_string();
+    let has_time = lrc_last_time(&raw).is_some();
+    let (synced, plain) = if has_time && raw.chars().count() > 40 {
+        let plain = collapse_newlines(&strip_bracket_tags(&raw)).trim().to_string();
+        (Some(raw), if plain.is_empty() { None } else { Some(plain) })
+    } else {
+        let plain = strip_bracket_tags(&raw).trim().to_string();
+        (None, if plain.chars().count() > 24 { Some(plain) } else { None })
+    };
+    if synced.is_none() && plain.is_none() {
+        return None;
+    }
+    Some(evaluate_cand(
+        req, "NetEase", &id, s_of(song.get("name")).unwrap_or(""), &an, &album,
+        dur, synced, plain, None, 0.0,
+    ))
+}
+
+/* ----- perakitan payload berlapis ----- */
+
+fn candidates_json(cands: &[Cand], selected_fp: Option<&str>) -> Vec<Value> {
+    let mut sorted: Vec<&Cand> = cands.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.rejected.is_some(), std::cmp::Reverse((a.score * 1000.0) as i64))
+            .cmp(&(b.rejected.is_some(), std::cmp::Reverse((b.score * 1000.0) as i64)))
+    });
+    // Teks tertanam (syncedLyrics/plainLyrics) hanya untuk kandidat
+    // yang tidak rejected: UI bisa mengganti kandidat secara lokal dan
+    // backend bisa memaksa pilihan dari payload/cache yang sama tanpa
+    // refetch yang hasilnya belum tentu sama. Kandidat rejected tidak
+    // diberi teks supaya tidak bisa diterapkan lewat jalur lokal UI.
+    // Semua kandidat tidak rejected ikut dilaporkan (tidak terpotong
+    // batas 12) supaya pilihan pengguna selalu bisa dipaksa; kandidat
+    // rejected hanya mengisi sampai 12 baris pertama.
+    let mut selected_marked = false;
+    sorted
+        .into_iter()
+        .enumerate()
+        .filter(|(i, c)| *i < 12 || c.rejected.is_none())
+        .map(|(_, c)| {
+            let selected = !selected_marked
+                && Some(c.fingerprint.as_str()) == selected_fp;
+            selected_marked |= selected;
+            json!({
+                "source": c.source,
+                "version": c.version,
+                "durationDiff": c.duration_diff.map(|d| num_value((d * 10.0).round() / 10.0)),
+                "id": c.id,
+                "fingerprint": c.fingerprint,
+                "offset": 0,
+                "score": num_value((c.score * 100.0).round() / 100.0),
+                "synced": c.synced.is_some(),
+                "plain": c.plain.is_some(),
+                "syncedLyrics": if c.rejected.is_none() { c.synced.clone() } else { None },
+                "plainLyrics": if c.rejected.is_none() { c.plain.clone() } else { None },
+                "selected": selected,
+                "rejected": c.rejected,
+                "note": c.note,
+            })
+        })
+        .collect()
+}
+
+fn lyrics_terms(title: &str, artist: &str) -> (String, String, String) {
+    let ct = clean_title(title);
+    let pa = primary_artist(artist);
+    let mut t_use = if ct.is_empty() { title.to_string() } else { ct };
+    let mut a_use = if pa.is_empty() { artist.to_string() } else { pa.clone() };
+    if let Some((d1, d2)) = dash_split(&t_use.clone()) {
+        if a_use.is_empty() || sim_score(&d1, &a_use) >= 0.45 {
+            if a_use.is_empty() {
+                a_use = d1;
+            }
+            t_use = d2;
+        }
+    }
+    (t_use, a_use, pa)
+}
+
+/// Judul untuk pencarian berlapis: buang ekor "| ..." (nama kanal/seri
+/// live) yang membuat LRCLIB/fallback gagal cocok. Jalur lama tidak
+/// diubah; versi tetap dideteksi dari judul mentah.
+fn layered_search_title(t_use: &str) -> String {
+    let head = t_use.split('|').next().unwrap_or(t_use).trim();
+    if head.is_empty() { t_use.to_string() } else { head.to_string() }
+}
+
+/// Pola judul video "Kanal - Artis - Judul | Seri Live": segmen kedua
+/// adalah artis sebenarnya. Hanya bila judul mentah memang diawali
+/// nama kanal/artis dari metadata, supaya judul berstrip biasa aman.
+fn layered_terms(raw_title: &str, raw_artist: &str, t_use: &str, a_use: &str) -> (String, String) {
+    let title = layered_search_title(t_use);
+    if !raw_artist.is_empty()
+        && norm(raw_title).starts_with(&norm(raw_artist))
+    {
+        if let Some((d1, d2)) = dash_split(&title) {
+            if sim_score(&d1, a_use) < 0.45 && d1.split_whitespace().count() <= 4 {
+                return (layered_search_title(&d2), primary_artist(&d1));
+            }
+        }
+    }
+    (title, a_use.to_string())
+}
+
+fn fetch_lyrics_layered(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: f64,
+    browse_param_val: &str,
+    video_id: &str,
+) -> Value {
+    let (t_raw, a_raw, _pa) = lyrics_terms(title, artist);
+    let (t_use, a_use) = layered_terms(title, artist, &t_raw, &a_raw);
+    let req = LyricReq {
+        title: t_use.clone(),
+        artist: a_use.clone(),
+        album: album.to_string(),
+        duration,
+        version: version_of(title, album),
+    };
+    let mut cands: Vec<Cand> = Vec::new();
+
+    // 1) LRCLIB exact (1 request) || YTM plain (lyricsBrowseId dipakai).
+    let (exact, ytm) = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| lrclib_exact_layered(&req, &t_use, &a_use));
+        let h2 = scope.spawn(|| {
+            let bid = resolve_lyrics_browse_id(browse_param_val, video_id);
+            let plain = ytm_plain(&bid);
+            (bid, plain)
+        });
+        (h1.join().unwrap_or(None), h2.join().unwrap_or_default())
+    });
+    let state = exact_state(req.version, exact.as_ref());
+    if let Some(c) = exact {
+        cands.push(c);
+    }
+    let (browse_id, ytm_plain_text) = ytm;
+    if let Some(p) = &ytm_plain_text {
+        cands.push(evaluate_cand(
+            &req, "YouTube Music",
+            if browse_id.is_empty() { "ytm" } else { &browse_id },
+            &req.title, &req.artist, &req.album, None,
+            None, Some(p.clone()), Some("unknown"), 0.0,
+        ));
+    }
+
+    // 2) LRCLIB search: request kedua & terakhir, hanya bila perlu.
+    if lrclib_request_budget(state) > 1 {
+        for c in lrclib_search_layered(&req, &t_use, &a_use) {
+            if !cands.iter().any(|x| x.source == c.source && x.id == c.id) {
+                cands.push(c);
+            }
+        }
+    }
+
+    // 3) Caption manual hanya pada kondisi pemicu.
+    let mut forced_fp: Option<String> = None;
+    let mut tracks: Vec<CapTrack> = Vec::new();
+    let mut tracks_fetched = false;
+    let best_synced = best_cand_idx(&cands, true);
+    let best_diff = best_synced.and_then(|i| cands[i].duration_diff);
+    if !video_id.is_empty() && caption_trigger(req.version, best_synced.is_some(), best_diff) {
+        tracks = yt_caption_tracks(video_id);
+        tracks_fetched = true;
+        let plain_ref = ytm_plain_text.as_deref();
+        let bonus = if special_version(req.version) || best_diff.map(|d| d > 8.0).unwrap_or(false) {
+            2.0
+        } else {
+            0.8
+        };
+        if let Some(c) = fetch_caption_cand(&req, video_id, &tracks, false, plain_ref, bonus) {
+            if special_version(req.version) || best_diff.map(|d| d > 8.0).unwrap_or(false) {
+                forced_fp = Some(c.fingerprint.clone());
+            }
+            cands.push(c);
+        }
+    }
+
+    // 4) Fallback lama utuh bila masih belum ada synced.
+    if best_cand_idx(&cands, true).is_none() {
+        let want_ovh = best_cand_idx(&cands, false).is_none();
+        let (ne, tx, ovh) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| netease_candidate(&req, &t_use, &a_use));
+            let h2 = scope.spawn(|| textyl_lyrics(&t_use, &a_use));
+            let h3 = scope.spawn(|| if want_ovh { lyrics_ovh(&t_use, &a_use) } else { None });
+            (
+                h1.join().unwrap_or(None),
+                h2.join().unwrap_or(None),
+                h3.join().unwrap_or(None),
+            )
+        });
+        if let Some(c) = ne {
+            cands.push(c);
+        }
+        if let Some(s) = tx {
+            cands.push(evaluate_cand(
+                &req, "Textyl", &format!("textyl:{}:{}", norm(&t_use), norm(&a_use)),
+                &req.title, &req.artist, &req.album, None,
+                Some(s), None, Some("unknown"), -0.2,
+            ));
+        }
+        if let Some(p) = ovh {
+            cands.push(evaluate_cand(
+                &req, "lyrics.ovh", &format!("ovh:{}:{}", norm(&a_use), norm(&t_use)),
+                &req.title, &req.artist, &req.album, None,
+                None, Some(p), Some("unknown"), -0.2,
+            ));
+        }
+    }
+
+    // 5) Caption otomatis terfilter: jalan terakhir untuk synced.
+    if best_cand_idx(&cands, true).is_none() && !video_id.is_empty() {
+        if !tracks_fetched {
+            tracks = yt_caption_tracks(video_id);
+        }
+        let plain_ref = best_cand_idx(&cands, false)
+            .and_then(|i| cands[i].plain.clone());
+        if let Some(c) = fetch_caption_cand(
+            &req, video_id, &tracks, true, plain_ref.as_deref(), -0.3,
+        ) {
+            cands.push(c);
+        }
+    }
+
+    // Pemilihan: synced terbaik (caption manual terpaksa menang pada
+    // versi khusus/risiko durasi), plain YTM didahulukan seperti lama
+    // kecuali versi khusus memakai plain caption videonya sendiri.
+    let synced_idx = forced_fp
+        .as_ref()
+        .and_then(|fp| cands.iter().position(|c| &c.fingerprint == fp && c.synced.is_some()))
+        .or_else(|| best_cand_idx(&cands, true));
+    let plain_idx = if special_version(req.version) {
+        synced_idx.filter(|&i| cands[i].plain.is_some())
+            .or_else(|| best_cand_idx(&cands, false))
+    } else {
+        cands.iter().position(|c| c.source == "YouTube Music" && c.plain.is_some() && cand_usable(c))
+            .or_else(|| best_cand_idx(&cands, false))
+    };
+    let synced = synced_idx.and_then(|i| cands[i].synced.clone());
+    let plain = plain_idx.and_then(|i| cands[i].plain.clone())
+        .or_else(|| synced_idx.and_then(|i| cands[i].plain.clone()));
+    let source = synced_idx.map(|i| cands[i].source.clone())
+        .or_else(|| plain_idx.map(|i| cands[i].source.clone()));
+    let selected_fp = synced_idx.or(plain_idx).map(|i| cands[i].fingerprint.clone());
+    let selected_diff = synced_idx.and_then(|i| cands[i].duration_diff);
+
+    json!({
+        "synced": synced,
+        "plain": plain,
+        "source": source,
+        "layered": true,
+        "version": req.version,
+        "fingerprint": selected_fp,
+        "durationDiff": selected_diff.map(|d| num_value((d * 10.0).round() / 10.0)),
+        "candidates": candidates_json(&cands, selected_fp.as_deref()),
+    })
+}
+
+/// Pilihan kandidat dari UI: `candidate=` / `candidateId=` /
+/// `fingerprint=` (UI mengirim ketiganya dengan nilai sama). Nilai
+/// kosong/whitespace dilewati; urutan di atas yang menang bila beda.
+fn requested_candidate(query: &[(String, String)]) -> Option<String> {
+    ["candidate", "candidateId", "fingerprint"]
+        .iter()
+        .filter_map(|name| qget(query, name))
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Paksa kandidat pilihan pengguna pada payload berlapis. Berlaku
+/// hanya bila fingerprint-nya ada di `candidates[]`, kandidat itu
+/// tidak rejected, dan teks tertanamnya tersedia; selain itu payload
+/// dibiarkan apa adanya (pilihan otomatis server). Bila berlaku,
+/// synced/plain/source/fingerprint/durationDiff level atas persis
+/// milik kandidat itu (tidak dicampur kandidat lain, mis. plain YTM),
+/// dan tepat satu kandidat bertanda `selected`. Skor rendah bukan
+/// penghalang: pengguna sendiri yang memilih kandidat ini. Fungsi
+/// murni atas payload (termasuk dari cache) supaya pilihan yang sama
+/// selalu menghasilkan lirik yang sama tanpa refetch.
+fn apply_candidate_choice(payload: &mut Value, requested: Option<&str>) -> bool {
+    let Some(fp) = requested.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(m) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(cands) = m.get("candidates").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    let embedded = |c: &Value, key: &str| {
+        c.get(key)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+    };
+    let Some((idx, cand)) = cands.iter().enumerate().find(|(_, c)| {
+        c.get("fingerprint").and_then(|x| x.as_str()) == Some(fp)
+            && c.get("rejected")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            && (embedded(c, "syncedLyrics").is_some()
+                || embedded(c, "plainLyrics").is_some())
+    }) else {
+        return false;
+    };
+    let synced = embedded(cand, "syncedLyrics");
+    let plain = embedded(cand, "plainLyrics");
+    let source = cand.get("source").cloned().unwrap_or(Value::Null);
+    let duration_diff = cand.get("durationDiff").cloned().unwrap_or(Value::Null);
+    m.insert("synced".into(), json!(synced));
+    m.insert("plain".into(), json!(plain));
+    m.insert("source".into(), source);
+    m.insert("fingerprint".into(), json!(fp));
+    m.insert("durationDiff".into(), duration_diff);
+    if let Some(cands) = m.get_mut("candidates").and_then(|c| c.as_array_mut()) {
+        for (i, c) in cands.iter_mut().enumerate() {
+            if let Value::Object(cm) = c {
+                cm.insert("selected".into(), json!(i == idx));
+            }
+        }
+    }
+    true
+}
+
+/// Offset per kandidat: `candidateOffsets=<fingerprint>:<detik>,...`
+/// (atau satu `candidateOffset=`). Offset generik `offset=` tetap
+/// berlaku bila fingerprint terpilih tidak ada di peta.
+fn parse_candidate_offsets(query: &[(String, String)]) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for name in ["candidateOffsets", "candidateOffset"] {
+        if let Some(raw) = qget(query, name) {
+            for part in raw.split(',') {
+                if let Some((fp, secs)) = part.trim().split_once(':') {
+                    if let Ok(v) = secs.trim().parse::<f64>() {
+                        out.insert(fp.trim().to_string(), v.clamp(-30.0, 30.0));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn effective_offset(
+    generic: f64,
+    selected_fp: Option<&str>,
+    offsets: &HashMap<String, f64>,
+) -> f64 {
+    selected_fp
+        .and_then(|fp| offsets.get(fp).copied())
+        .unwrap_or(generic)
+}
+
 fn route_lyrics(query: &[(String, String)]) -> Value {
     let title = qget(query, "title").unwrap_or("");
     let artist = qget(query, "artist").unwrap_or("");
+    let album = qget(query, "album").unwrap_or("");
     let duration = js_number(qget(query, "duration").map(|s| Value::String(s.to_string())).as_ref());
-    let browse_id = qget(query, "browseId").unwrap_or("");
+    let browse_id = browse_param(query);
+    let video_id = qget(query, "videoId").unwrap_or("");
+    // Feature flag v3.2.3: ?layered=0 (atau env ADIPLAY_LYRICS_LAYERED=0)
+    // mengembalikan hasil jalur lama persis; query menang atas env.
+    let env_flag = std::env::var("ADIPLAY_LYRICS_LAYERED").ok();
+    let layered = layered_enabled(qget(query, "layered"), env_flag.as_deref());
     let key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
+        if layered { "l1" } else { "l0" },
         norm(title),
         norm(artist),
+        norm(album),
         duration.round() as i64,
-        browse_id
+        browse_id,
+        video_id
     );
     let cached_base = { lyrics_cache().lock().unwrap().fresh(&key) };
     let base = match cached_base {
         Some(v) => v,
         None => {
-            let v = fetch_lyrics_payload(title, artist, duration, browse_id);
-            let ttl = if truthy(v.get("synced")) || truthy(v.get("plain")) {
-                Duration::from_millis(6 * 3600 * 1000)
+            let v = if layered {
+                fetch_lyrics_layered(title, artist, album, duration, browse_id, video_id)
             } else {
-                Duration::from_millis(10 * 60 * 1000)
+                fetch_lyrics_payload(title, artist, duration, browse_id)
             };
-            lyrics_cache().lock().unwrap().put(&key, v.clone(), ttl, 200);
+            // Kosong tidak di-cache (kedua jalur): retry harus mencoba lagi.
+            if should_cache_lyrics(&v) {
+                lyrics_cache()
+                    .lock().unwrap()
+                    .put(&key, v.clone(), Duration::from_millis(6 * 3600 * 1000), 200);
+            }
             v
         }
     };
     // Aditif v3.1: ?offset=<detik> menggeser timing; `lines` siap render
     // ({t,text}, t sudah termasuk [offset:] LRC + offset permintaan).
-    // `synced`/`plain`/`source` persis v2.9.9 tidak diubah.
-    let offset = js_number(
+    // v3.2.3: offset per kandidat lewat candidateOffsets=<fp>:<detik>,...
+    // menang atas offset generik bila fingerprint terpilih cocok.
+    let generic_offset = js_number(
         qget(query, "offset").map(|x| Value::String(x.to_string())).as_ref(),
     )
     .clamp(-30.0, 30.0);
+    let cand_offsets = parse_candidate_offsets(query);
     let mut out = base;
+    // Pilihan kandidat pengguna dipaksa di sini, sesudah cache: payload
+    // dasar yang di-cache tetap pilihan otomatis (tidak tercemar pilihan
+    // satu permintaan), teks tertanam membuat pemaksaan deterministik
+    // tanpa refetch, dan offset/lines di bawah mengikuti fingerprint
+    // kandidat yang akhirnya terpilih.
+    apply_candidate_choice(&mut out, requested_candidate(query).as_deref());
     if let Value::Object(m) = &mut out {
+        let selected_fp = m.get("fingerprint").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let offset = effective_offset(generic_offset, selected_fp.as_deref(), &cand_offsets);
         m.insert("offset".into(), num_value(offset));
         if let Some(vid) = qget(query, "videoId").filter(|x| !x.is_empty()) {
             m.insert("videoId".into(), json!(vid));
+        }
+        if let Some(cands) = m.get_mut("candidates").and_then(|c| c.as_array_mut()) {
+            for c in cands.iter_mut() {
+                if let Value::Object(cm) = c {
+                    let fp = cm.get("fingerprint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let off = cand_offsets.get(&fp).copied()
+                        .unwrap_or(if Some(fp.as_str()) == selected_fp.as_deref() { generic_offset } else { 0.0 });
+                    cm.insert("offset".into(), num_value(off));
+                }
+            }
         }
         let lines = match m.get("synced").and_then(|x| x.as_str()) {
             Some(synced) => parse_lrc_lines(synced, offset),
@@ -2921,4 +4134,575 @@ pub fn handle(path: &str, query: &[(String, String)]) -> Option<(u16, String, Ve
         }
     }
     Some((status, ct, body))
+}
+
+/* ----- tes unit A/B simulasi lirik berlapis v3.2.3 (tanpa jaringan) ----- */
+#[cfg(test)]
+mod lyrics_layered_tests {
+    use super::*;
+
+    fn req(title: &str, artist: &str, album: &str, duration: f64) -> LyricReq {
+        LyricReq {
+            title: clean_title(title),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration,
+            version: version_of(title, album),
+        }
+    }
+
+    fn lrc(lines: usize, step: f64) -> String {
+        (0..lines)
+            .map(|i| {
+                let t = 5.0 + i as f64 * step;
+                format!("[{:02}:{:05.2}]baris lirik nomor {} yang cukup panjang", (t / 60.0) as i64, t % 60.0, i)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn cand(r: &LyricReq, title: &str, artist: &str, album: &str, dur: f64, synced: bool) -> Cand {
+        evaluate_cand(
+            r, "LRCLIB", "1", title, artist, album,
+            if dur > 0.0 { Some(dur) } else { None },
+            if synced { Some(lrc(20, 10.0)) } else { None },
+            Some("teks plain lirik yang cukup panjang untuk lolos".into()),
+            None, 0.0,
+        )
+    }
+
+    fn caption_events(spec: &[(f64, &str)]) -> Value {
+        Value::Array(
+            spec.iter()
+                .map(|(t, text)| json!({"tStartMs": (t * 1000.0) as i64, "segs": [{"utf8": text}]}))
+                .collect(),
+        )
+    }
+
+    fn good_caption_events() -> Value {
+        let words = [
+            "aku berjalan di bawah langit malam ini",
+            "kau datang membawa cahaya untuk hati",
+            "kita berjanji tak akan pernah pergi",
+            "cinta ini tumbuh di setiap hari",
+            "aku menatap bintang yang jauh sekali",
+            "kau tersenyum dan dunia pun berhenti",
+            "kita melangkah menuju pagi yang cerah",
+            "cinta kita takkan pernah berubah arah",
+            "aku dan kau selamanya bersama lagi",
+            "hati ini hanya untukmu seorang diri",
+        ];
+        caption_events(
+            &words.iter().enumerate()
+                .map(|(i, w)| (10.0 + i as f64 * 20.0, *w))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn t01_flag_query_menang_atas_env() {
+        assert!(!layered_enabled(Some("0"), Some("1")));
+        assert!(layered_enabled(Some("1"), Some("0")));
+        assert!(!layered_enabled(None, Some("off")));
+        assert!(layered_enabled(None, None));
+        assert!(layered_enabled(Some("aneh"), None));
+    }
+
+    #[test]
+    fn t02_deteksi_versi() {
+        assert_eq!(version_of("Lagu (Live at Jakarta)", ""), "live");
+        assert_eq!(version_of("Lagu - Remix", ""), "remix");
+        assert_eq!(version_of("Lagu (Cover by Budi)", ""), "cover");
+        assert_eq!(version_of("Lagu (Sped Up)", ""), "sped-up");
+        assert_eq!(version_of("Lagu (Slowed + Reverb)", ""), "slowed");
+        assert_eq!(version_of("Lagu (Acoustic)", ""), "acoustic");
+        assert_eq!(version_of("Live Forever", ""), "original");
+        assert_eq!(version_of("Evaluasi | Sounds Live #124", ""), "live");
+        assert_eq!(layered_search_title("Evaluasi | Sounds Live #124"), "Evaluasi");
+        assert_eq!(
+            layered_terms(
+                "Sounds From The Corner - Hindia - Evaluasi | Live #124",
+                "Sounds From The Corner",
+                "Hindia - Evaluasi | Live #124",
+                "Sounds From The Corner",
+            ),
+            ("Evaluasi".to_string(), "Hindia".to_string())
+        );
+        assert_eq!(version_of("Lagu Biasa", ""), "original");
+    }
+
+    #[test]
+    fn t03_pemicu_caption_manual() {
+        assert!(caption_trigger("original", false, None)); // kosong
+        assert!(caption_trigger("live", true, Some(1.0))); // versi khusus
+        assert!(caption_trigger("sped-up", true, Some(0.0)));
+        assert!(caption_trigger("original", true, Some(8.5))); // risiko >8
+        assert!(!caption_trigger("original", true, Some(8.0)));
+        assert!(!caption_trigger("original", true, Some(2.0)));
+        assert!(!caption_trigger("original", true, None));
+    }
+
+    #[test]
+    fn t04_lrclib_hemat_dan_cache_kosong() {
+        assert_eq!(lrclib_request_budget(ExactState::GoodSynced), 1);
+        assert_eq!(lrclib_request_budget(ExactState::WeakSynced), 2);
+        assert_eq!(lrclib_request_budget(ExactState::PlainOnly), 2);
+        assert_eq!(lrclib_request_budget(ExactState::Miss), 2);
+        assert!(!should_cache_lyrics(&json!({"synced": null, "plain": null})));
+        assert!(should_cache_lyrics(&json!({"synced": "[00:01]x", "plain": null})));
+        assert!(should_cache_lyrics(&json!({"synced": null, "plain": "teks"})));
+    }
+
+    #[test]
+    fn t05_retry_429_berjeda() {
+        assert_eq!(retry_delay_ms(429, None), Some(700));
+        assert_eq!(retry_delay_ms(429, Some("1")), Some(1000));
+        assert_eq!(retry_delay_ms(429, Some("30")), Some(2000)); // dibatasi
+        assert_eq!(retry_delay_ms(404, None), None);
+        assert_eq!(retry_delay_ms(200, None), None);
+        assert_eq!(retry_delay_ms(500, None), None);
+    }
+
+    #[test]
+    fn t06_durasi_mustahil_ditolak() {
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let c = cand(&r, "Lagu Cinta", "Budi", "", 280.0, true);
+        assert!(c.rejected.is_some());
+        let ok = cand(&r, "Lagu Cinta", "Budi", "", 228.0, true);
+        assert!(ok.rejected.is_none());
+    }
+
+    #[test]
+    fn t07_synced_versi_lain_dibuang_plain_bertahan() {
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let live = cand(&r, "Lagu Cinta (Live at Jakarta)", "Budi", "", 225.0, true);
+        assert!(live.synced.is_none());
+        assert!(live.plain.is_some());
+        assert!(live.rejected.is_none());
+        let sped = cand(&r, "Lagu Cinta (Sped Up)", "Budi", "", 196.0, true);
+        assert!(sped.synced.is_none()); // sped selalu, walau beda kecil
+    }
+
+    #[test]
+    fn t08_versi_khusus_sama_diterima_beda_ditolak() {
+        let r = req("Lagu Cinta (Live at Jakarta)", "Budi", "", 240.0);
+        assert_eq!(r.version, "live");
+        let live = cand(&r, "Lagu Cinta (Live)", "Budi", "", 218.0, true);
+        assert!(live.synced.is_some() && live.rejected.is_none());
+        let studio = cand(&r, "Lagu Cinta", "Budi", "", 200.0, true);
+        assert!(studio.synced.is_none()); // timing studio != live
+    }
+
+    #[test]
+    fn t09_album_menambah_mengurang_bukan_menolak() {
+        let r = req("Lagu Cinta", "Budi", "Album Pertama", 200.0);
+        let sama = cand(&r, "Lagu Cinta", "Budi", "Album Pertama", 201.0, true);
+        let beda = cand(&r, "Lagu Cinta", "Budi", "Kompilasi Lain Sekali", 201.0, true);
+        assert!(sama.score > beda.score);
+        assert!(beda.rejected.is_none());
+    }
+
+    #[test]
+    fn t10_judul_artis_mustahil_ditolak() {
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let lain = cand(&r, "Hujan Di Bulan Juni", "Seseorang", "", 200.0, true);
+        assert!(lain.rejected.is_some());
+        let artis_lain = cand(&r, "Lagu Cinta", "Penyanyi Berbeda", "", 200.0, true);
+        assert!(artis_lain.rejected.is_some() || artis_lain.score < cand(&r, "Lagu Cinta", "Budi", "", 200.0, true).score);
+    }
+
+    #[test]
+    fn t11_timing_melewati_durasi_dibuang() {
+        let r = req("Lagu Cinta", "Budi", "", 120.0);
+        let c = evaluate_cand(
+            &r, "LRCLIB", "9", "Lagu Cinta", "Budi", "", Some(121.0),
+            Some(lrc(20, 12.0)), Some("plain cukup panjang sekali".into()), None, 0.0,
+        );
+        assert!(c.synced.is_none());
+        assert!(c.plain.is_some());
+    }
+
+    #[test]
+    fn t12_pilih_terbaik_durasi_dan_synced() {
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let jauh = cand(&r, "Lagu Cinta", "Budi", "", 207.0, true);
+        let dekat = cand(&r, "Lagu Cinta", "Budi", "", 201.0, true);
+        let plain_saja = cand(&r, "Lagu Cinta", "Budi", "", 200.0, false);
+        let cands = vec![jauh, plain_saja, dekat];
+        assert_eq!(best_cand_idx(&cands, true), Some(2));
+    }
+
+    #[test]
+    fn t13_caption_manual_parse_dedupe_music() {
+        let mut spec: Vec<(f64, &str)> = vec![(0.0, "[Music]"), (5.0, "aku berjalan di malam ini"), (8.0, "aku berjalan di malam ini sekali")];
+        let ev = good_caption_events();
+        let mut arr = caption_events(&spec).as_array().unwrap().clone();
+        arr.extend(ev.as_array().unwrap().iter().skip(1).cloned());
+        spec.clear();
+        let out = process_caption_events(&Value::Array(arr), false, "id", 210.0, None)
+            .expect("caption manual layak");
+        assert!(out.lines >= 9);
+        assert!(!out.plain.contains("[Music]"));
+        assert!(out.synced.contains("[00:05.00]") || out.synced.contains("[00:08.00]") || out.lines >= 10);
+        // rolling dedupe: baris pendek tergantikan versi panjangnya
+        assert!(!out.plain.lines().any(|l| l == "aku berjalan di malam ini"));
+    }
+
+    #[test]
+    fn t14_caption_auto_music_berat_ditolak() {
+        let mut spec: Vec<(f64, &str)> = (0..8).map(|i| (i as f64 * 10.0, "[Music]")).collect();
+        spec.extend([(90.0, "aku berjalan di bawah langit"), (110.0, "kau datang membawa cahaya hati")]);
+        assert!(process_caption_events(&caption_events(&spec), true, "id", 200.0, None).is_none());
+    }
+
+    #[test]
+    fn t15_caption_auto_cakupan_rendah_ditolak() {
+        // 10 baris bagus tetapi berhenti di 30% durasi
+        let words = ["aku berjalan di bawah langit malam", "kau datang membawa cahaya hati ini",
+            "kita berjanji tak akan pernah pergi", "cinta ini tumbuh di setiap hari",
+            "aku menatap bintang yang jauh sekali", "kau tersenyum dunia pun berhenti",
+            "kita melangkah menuju pagi cerah", "cinta kita takkan berubah arah",
+            "aku dan kau selamanya bersama", "hati ini hanya untukmu seorang"];
+        let spec: Vec<(f64, &str)> = words.iter().enumerate()
+            .map(|(i, w)| (5.0 + i as f64 * 6.0, *w)).collect();
+        assert!(process_caption_events(&caption_events(&spec), true, "id", 200.0, None).is_none());
+        // baris terlalu sedikit juga ditolak untuk auto
+        assert!(process_caption_events(&caption_events(&spec[..4]), true, "id", 60.0, None).is_none());
+    }
+
+    #[test]
+    fn t16_caption_auto_bahasa_dan_overlap() {
+        let ev = good_caption_events();
+        // bahasa asing tanpa plain pembanding -> tolak
+        assert!(process_caption_events(&ev, true, "ko", 210.0, None).is_none());
+        // plain bahasa lain (overlap rendah) -> tolak
+        let plain_en = "the quick brown fox jumps over lazy dogs tonight baby love heart never";
+        assert!(process_caption_events(&ev, true, "id", 210.0, Some(plain_en)).is_none());
+        // plain sejalan -> terima
+        let plain_id = "aku berjalan di bawah langit malam ini kau datang membawa cahaya untuk hati kita berjanji tak akan pernah pergi cinta ini tumbuh di setiap hari aku menatap bintang yang jauh sekali";
+        assert!(process_caption_events(&ev, true, "id", 210.0, Some(plain_id)).is_some());
+    }
+
+    #[test]
+    fn t17_caption_auto_bagus_diterima() {
+        let out = process_caption_events(&good_caption_events(), true, "id", 210.0, None)
+            .expect("auto layak");
+        assert_eq!(out.lines, 10);
+        assert!(out.coverage > 0.8);
+        assert!(out.synced.starts_with("[00:10.00]"));
+    }
+
+    #[test]
+    fn t18_lyrics_browse_id_diekstrak_dan_param() {
+        let d = json!({"contents": [
+            {"tabRenderer": {"endpoint": {"browseEndpoint": {"browseId": "MPTRt123"}}}},
+            {"tabRenderer": {"endpoint": {"browseEndpoint": {"browseId": "MPLYt456"}}}},
+        ]});
+        let (lyr, rel) = extract_tab_browse_ids(&d);
+        assert_eq!(lyr.as_deref(), Some("MPLYt456"));
+        assert_eq!(rel.as_deref(), Some("MPTRt123"));
+        let q = vec![("lyricsBrowseId".to_string(), "MPLYt999".to_string())];
+        assert_eq!(browse_param(&q), "MPLYt999");
+        let q2 = vec![
+            ("browseId".to_string(), "MPLYt111".to_string()),
+            ("lyricsBrowseId".to_string(), "MPLYt999".to_string()),
+        ];
+        assert_eq!(browse_param(&q2), "MPLYt111");
+        // track caption: manual vs asr
+        let player = json!({"captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+            {"baseUrl": "https://x/1", "languageCode": "id"},
+            {"baseUrl": "https://x/2", "languageCode": "en", "kind": "asr"},
+        ]}}});
+        let tracks = parse_caption_tracks(&player);
+        assert_eq!(tracks.len(), 2);
+        assert!(!tracks[0].auto && tracks[1].auto);
+        assert_eq!(caption_json3_url("https://x/t?fmt=srv3&lang=id"), "https://x/t?fmt=json3&lang=id");
+        assert_eq!(caption_json3_url("https://x/t?lang=id"), "https://x/t?lang=id&fmt=json3");
+    }
+
+    #[test]
+    fn t19_candidates_array_bentuk() {
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let a = cand(&r, "Lagu Cinta", "Budi", "", 201.0, true);
+        let fp = a.fingerprint.clone();
+        let b = cand(&r, "Hujan Lain", "Orang", "", 200.0, true);
+        let arr = candidates_json(&[a, b], Some(&fp));
+        assert_eq!(arr.len(), 2);
+        let first = &arr[0];
+        for k in ["source", "version", "durationDiff", "id", "fingerprint", "offset", "selected"] {
+            assert!(first.get(k).is_some(), "field {} hilang", k);
+        }
+        assert_eq!(first["selected"], json!(true));
+        assert_eq!(first["durationDiff"], json!(1));
+        assert_eq!(arr[1]["selected"], json!(false));
+    }
+
+    #[test]
+    fn t20_offset_per_fingerprint() {
+        let q = vec![("candidateOffsets".to_string(), "abc123:2.5,def456:-1".to_string())];
+        let map = parse_candidate_offsets(&q);
+        assert_eq!(effective_offset(0.5, Some("abc123"), &map), 2.5);
+        assert_eq!(effective_offset(0.5, Some("def456"), &map), -1.0);
+        assert_eq!(effective_offset(0.5, Some("lain"), &map), 0.5);
+        assert_eq!(effective_offset(0.5, None, &map), 0.5);
+        let q2 = vec![("candidateOffset".to_string(), "abc123:99".to_string())];
+        assert_eq!(parse_candidate_offsets(&q2)["abc123"], 30.0); // clamp
+    }
+
+    #[test]
+    fn t21_fingerprint_stabil_dan_beda() {
+        let a = fingerprint_of("LRCLIB", "42", "[00:01]halo dunia ini lirik");
+        let b = fingerprint_of("LRCLIB", "42", "[00:01]halo dunia ini lirik");
+        let c = fingerprint_of("NetEase", "42", "[00:01]halo dunia ini lirik");
+        let d = fingerprint_of("LRCLIB", "43", "[00:01]halo dunia ini lirik");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn t22_ab_simulasi_lama_vs_berlapis() {
+        // Skenario: kandidat LRCLIB satu-satunya versi live beda 25 dtk
+        // untuk lagu studio. Jalur lama (pick_best) menerimanya sebagai
+        // synced; jalur berlapis membuang synced-nya dan memicu caption.
+        let legacy_cands = vec![json!({
+            "trackName": "Lagu Cinta (Live at Jakarta)", "artistName": "Budi",
+            "duration": 225, "syncedLyrics": lrc(20, 10.0), "plainLyrics": "plain",
+        })];
+        let legacy_pick = pick_best(&legacy_cands, "Lagu Cinta", "Budi", 200.0);
+        assert!(legacy_pick.is_some(), "A: lama menerima live sebagai synced");
+
+        let r = req("Lagu Cinta", "Budi", "", 200.0);
+        let layered = cand(&r, "Lagu Cinta (Live at Jakarta)", "Budi", "", 225.0, true);
+        assert!(layered.synced.is_none(), "B: berlapis membuang synced live");
+        assert!(caption_trigger(r.version, false, layered.duration_diff));
+
+        // Skenario normal: keduanya memilih kandidat yang sama bagusnya.
+        let normal = cand(&r, "Lagu Cinta", "Budi", "", 201.0, true);
+        assert!(normal.synced.is_some() && cand_usable(&normal));
+        assert!(!caption_trigger(r.version, true, normal.duration_diff));
+        assert_eq!(exact_state(r.version, Some(&normal)), ExactState::GoodSynced);
+        assert_eq!(lrclib_request_budget(exact_state(r.version, Some(&normal))), 1);
+    }
+
+    fn raw_cand(
+        fp: &str,
+        source: &str,
+        synced: Option<&str>,
+        plain: Option<&str>,
+        score: f64,
+        duration_diff: f64,
+        rejected: Option<&str>,
+    ) -> Cand {
+        Cand {
+            source: source.to_string(),
+            id: format!("id-{}", fp),
+            version: "original",
+            duration_diff: Some(duration_diff),
+            synced: synced.map(|s| s.to_string()),
+            plain: plain.map(|s| s.to_string()),
+            score,
+            title_sim: 1.0,
+            rejected: rejected.map(|s| s.to_string()),
+            note: None,
+            fingerprint: fp.to_string(),
+        }
+    }
+
+    /// Payload seperti hasil fetch_lyrics_layered: pilihan otomatis
+    /// kandidat pertama, plain level atas boleh pinjaman kandidat lain.
+    fn payload_of(cands: &[Cand], auto_fp: &str) -> Value {
+        json!({
+            "synced": "[00:01.00]otomatis",
+            "plain": "plain pinjaman kandidat lain",
+            "source": "SumberOtomatis",
+            "fingerprint": auto_fp,
+            "durationDiff": 1,
+            "candidates": candidates_json(cands, Some(auto_fp)),
+        })
+    }
+
+    #[test]
+    fn t23_param_pilihan_kandidat() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()
+        };
+        for name in ["candidate", "candidateId", "fingerprint"] {
+            assert_eq!(
+                requested_candidate(&q(&[(name, "fp123")])).as_deref(),
+                Some("fp123"),
+                "param {} harus diterima",
+                name
+            );
+        }
+        // UI mengirim ketiganya sama; bila beda urutan tetap deterministik.
+        assert_eq!(
+            requested_candidate(&q(&[
+                ("fingerprint", "fpF"),
+                ("candidateId", "fpC"),
+                ("candidate", "fpA"),
+            ])).as_deref(),
+            Some("fpA")
+        );
+        assert_eq!(
+            requested_candidate(&q(&[("candidate", "  "), ("candidateId", " fpC ")])).as_deref(),
+            Some("fpC")
+        );
+        assert_eq!(requested_candidate(&q(&[("title", "Lagu")])), None);
+        assert_eq!(requested_candidate(&q(&[("candidate", "")])), None);
+    }
+
+    #[test]
+    fn t24_candidates_teks_tertanam_hanya_tidak_rejected() {
+        let ok = raw_cand("fpOk", "LRCLIB", Some("[00:01.00]halo"), Some("halo"), 3.0, 1.0, None);
+        let plain_saja = raw_cand("fpPlain", "YouTube Music", None, Some("plain saja"), 2.0, 0.0, None);
+        let ditolak = raw_cand(
+            "fpRej", "LRCLIB", Some("[00:01.00]salah"), Some("salah"), 1.0, 80.0,
+            Some("durasi mustahil"),
+        );
+        let arr = candidates_json(&[ditolak, plain_saja, ok], Some("fpOk"));
+        let by_fp = |fp: &str| arr.iter().find(|c| c["fingerprint"] == json!(fp)).unwrap();
+        assert_eq!(by_fp("fpOk")["syncedLyrics"], json!("[00:01.00]halo"));
+        assert_eq!(by_fp("fpOk")["plainLyrics"], json!("halo"));
+        assert_eq!(by_fp("fpOk")["synced"], json!(true));
+        assert_eq!(by_fp("fpPlain")["syncedLyrics"], Value::Null);
+        assert_eq!(by_fp("fpPlain")["plainLyrics"], json!("plain saja"));
+        assert_eq!(by_fp("fpPlain")["synced"], json!(false));
+        // rejected: keberadaan lirik tetap dilaporkan, teksnya tidak,
+        // supaya tidak bisa diterapkan UI secara lokal.
+        assert_eq!(by_fp("fpRej")["synced"], json!(true));
+        assert_eq!(by_fp("fpRej")["syncedLyrics"], Value::Null);
+        assert_eq!(by_fp("fpRej")["plainLyrics"], Value::Null);
+    }
+
+    #[test]
+    fn t25_paksa_kandidat_pilihan_payload_dan_selected() {
+        let auto = raw_cand("fpAuto", "LRCLIB", Some("[00:01.00]otomatis"), Some("plain otomatis"), 3.0, 1.0, None);
+        // Skor rendah (tidak usable untuk pilihan otomatis) tetap harus
+        // bisa dipaksa: pengguna sendiri yang memilihnya.
+        let pilihan = raw_cand("fpPilih", "NetEase", Some("[00:02.00]pilihan"), Some("plain pilihan"), 0.1, 3.5, None);
+        assert!(!cand_usable(&pilihan));
+        let plain_saja = raw_cand("fpPlain", "YouTube Music", None, Some("plain ytm"), 2.0, 0.0, None);
+        let cands = vec![auto, pilihan, plain_saja];
+
+        for name in ["candidate", "candidateId", "fingerprint"] {
+            let query = vec![(name.to_string(), "fpPilih".to_string())];
+            let mut payload = payload_of(&cands, "fpAuto");
+            assert!(apply_candidate_choice(
+                &mut payload,
+                requested_candidate(&query).as_deref()
+            ));
+            assert_eq!(payload["synced"], json!("[00:02.00]pilihan"), "param {}", name);
+            assert_eq!(payload["plain"], json!("plain pilihan"), "param {}", name);
+            assert_eq!(payload["source"], json!("NetEase"), "param {}", name);
+            assert_eq!(payload["fingerprint"], json!("fpPilih"), "param {}", name);
+            assert_eq!(payload["durationDiff"], json!(3.5), "param {}", name);
+            let selected: Vec<&str> = payload["candidates"].as_array().unwrap().iter()
+                .filter(|c| c["selected"] == json!(true))
+                .map(|c| c["fingerprint"].as_str().unwrap())
+                .collect();
+            assert_eq!(selected, vec!["fpPilih"], "param {}", name);
+            // Offset per kandidat mengikuti fingerprint yang dipaksa.
+            let offsets = parse_candidate_offsets(&vec![
+                ("candidateOffsets".to_string(), "fpAuto:9,fpPilih:2.5".to_string()),
+            ]);
+            assert_eq!(
+                effective_offset(0.5, payload["fingerprint"].as_str(), &offsets),
+                2.5
+            );
+        }
+
+        // Kandidat plain-only: synced level atas jadi null, tidak
+        // meminjam synced/plain kandidat otomatis.
+        let mut payload = payload_of(&cands, "fpAuto");
+        assert!(apply_candidate_choice(&mut payload, Some("fpPlain")));
+        assert_eq!(payload["synced"], Value::Null);
+        assert_eq!(payload["plain"], json!("plain ytm"));
+        assert_eq!(payload["source"], json!("YouTube Music"));
+        assert_eq!(payload["fingerprint"], json!("fpPlain"));
+    }
+
+    #[test]
+    fn t26_paksa_gagal_bila_rejected_tidak_ada_atau_tanpa_teks() {
+        let auto = raw_cand("fpAuto", "LRCLIB", Some("[00:01.00]otomatis"), Some("plain otomatis"), 3.0, 1.0, None);
+        let ditolak = raw_cand(
+            "fpRej", "LRCLIB", Some("[00:01.00]salah"), Some("salah"), 1.0, 80.0,
+            Some("durasi mustahil"),
+        );
+        let cands = vec![auto, ditolak];
+        for requested in [Some("fpRej"), Some("fpTidakAda"), Some(""), None] {
+            let mut payload = payload_of(&cands, "fpAuto");
+            let before = payload.clone();
+            assert!(!apply_candidate_choice(&mut payload, requested));
+            assert_eq!(payload, before, "payload berubah untuk {:?}", requested);
+        }
+        // Payload lama tanpa teks tertanam (hanya boolean) tidak boleh
+        // dipaksa: teksnya tidak bisa direkonstruksi dari payload.
+        let mut lama = json!({
+            "synced": "[00:01.00]otomatis",
+            "plain": "plain otomatis",
+            "source": "LRCLIB",
+            "fingerprint": "fpAuto",
+            "candidates": [
+                {"fingerprint": "fpAuto", "source": "LRCLIB", "synced": true,
+                 "plain": true, "selected": true, "rejected": null},
+                {"fingerprint": "fpLama", "source": "NetEase", "synced": true,
+                 "plain": true, "selected": false, "rejected": null},
+            ],
+        });
+        let before = lama.clone();
+        assert!(!apply_candidate_choice(&mut lama, Some("fpLama")));
+        assert_eq!(lama, before);
+    }
+
+    #[test]
+    fn t27_kandidat_tidak_rejected_di_luar_12_tetap_bisa_dipaksa() {
+        // 14 kandidat tidak rejected: yang skornya paling rendah berada
+        // di luar 12 pertama tetapi tetap harus ada di candidates[]
+        // dan bisa dipaksa.
+        let mut cands: Vec<Cand> = (0..14)
+            .map(|i| {
+                raw_cand(
+                    &format!("fp{:02}", i),
+                    "LRCLIB",
+                    Some(&format!("[00:01.00]baris {}", i)),
+                    Some(&format!("plain {}", i)),
+                    10.0 - i as f64,
+                    i as f64,
+                    None,
+                )
+            })
+            .collect();
+        cands.push(raw_cand(
+            "fpRej", "LRCLIB", Some("[00:01.00]salah"), Some("salah"), 99.0, 80.0,
+            Some("durasi mustahil"),
+        ));
+        let arr = candidates_json(&cands, Some("fp00"));
+        assert_eq!(arr.len(), 14);
+        assert!(arr.iter().any(|c| c["fingerprint"] == json!("fp13")));
+        assert!(!arr.iter().any(|c| c["fingerprint"] == json!("fpRej")));
+
+        let mut payload = payload_of(&cands, "fp00");
+        assert!(apply_candidate_choice(&mut payload, Some("fp13")));
+        assert_eq!(payload["synced"], json!("[00:01.00]baris 13"));
+        assert_eq!(payload["fingerprint"], json!("fp13"));
+        assert_eq!(
+            payload["candidates"].as_array().unwrap().iter()
+                .filter(|c| c["selected"] == json!(true)).count(),
+            1
+        );
+
+        // Kandidat rejected hanya mengisi sampai 12 baris pertama.
+        let mut sedikit: Vec<Cand> = (0..2)
+            .map(|i| raw_cand(&format!("fpOk{}", i), "LRCLIB", Some("[00:01.00]x"), Some("x"), 3.0, 1.0, None))
+            .collect();
+        sedikit.extend((0..15).map(|i| {
+            raw_cand(
+                &format!("fpRej{:02}", i), "LRCLIB", Some("[00:01.00]salah"),
+                Some("salah"), 1.0, 80.0, Some("durasi mustahil"),
+            )
+        }));
+        assert_eq!(candidates_json(&sedikit, Some("fpOk0")).len(), 12);
+    }
 }

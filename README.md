@@ -122,7 +122,7 @@ uploaded anywhere, and there is no account to create.
 
 ## Screenshots
 
-Fresh screenshots from **v3.2.2-native** (desktop) and the Android companion.
+Fresh screenshots from **v3.2.3-native** (desktop) and the Android companion.
 
 | Home (dark) | Light theme |
 | --- | --- |
@@ -135,6 +135,8 @@ Fresh screenshots from **v3.2.2-native** (desktop) and the Android companion.
 | ![Lyrics with romanization and translation](docs/screenshots/lyrics.png) | ![Your Library](docs/screenshots/library.png) |
 | **Downloads** | **Settings** |
 | ![Downloads](docs/screenshots/downloads.png) | ![Settings](docs/screenshots/settings.png) |
+| **Lyrics candidate picker** | **Floating PiP compact lyrics** |
+| ![Lyrics candidate picker](docs/screenshots/lyrics-candidates.png) | ![Floating PiP with compact lyrics](docs/screenshots/pip-lyrics.png) |
 
 **Accent themes — green, gold, purple, blue recolor the whole app:**
 

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use store::{SavedItem, Store, Track};
 
-const VERSION: &str = "v3.2.2-native";
+const VERSION: &str = "v3.2.3-native";
 const QUOTES: &[&str] = &[
     "“Sesungguhnya bersama kesulitan ada kemudahan.” — QS Asy-Syarh 94:6",
     "“Allah tidak membebani seseorang melainkan sesuai kesanggupannya.” — QS Al-Baqarah 2:286",
@@ -149,6 +149,370 @@ fn first_playlist_browse(v: &Value) -> Option<String> {
     None
 }
 
+
+// ---------- metadata lirik per lagu + kandidat lirik (v3.2.3) ----------
+// Track (store.rs) sengaja tidak ditambah field agar struct-literal di
+// file lain tetap valid; metadata lirik disimpan terpisah di App,
+// ditangkap dari respons API (album dari item daftar, lyricsBrowseId
+// dari /api/next, versi dari field API atau judul lagu).
+#[derive(Clone, Debug, Default)]
+struct TrackLyricMeta {
+    lyrics_browse_id: String,
+    album: String,
+    version: String,
+}
+impl TrackLyricMeta {
+    fn merge(&mut self, other: &TrackLyricMeta) {
+        if !other.lyrics_browse_id.is_empty() {
+            self.lyrics_browse_id = other.lyrics_browse_id.clone();
+        }
+        if self.album.is_empty() { self.album = other.album.clone(); }
+        if self.version.is_empty() { self.version = other.version.clone(); }
+    }
+}
+
+/// Satu kandidat lirik dari /api/lyrics (`candidates[]`). Parsernya
+/// toleran: nama field alternatif diterima, fingerprint dihitung
+/// sendiri bila server tidak memberikannya, dan lirik tertanam
+/// (synced/plain/lines) dipakai untuk ganti kandidat tanpa menunggu
+/// jaringan bila tersedia.
+#[derive(Clone, Debug, Default)]
+struct LyricCandidate {
+    fingerprint: String,
+    source: String,
+    title: String,
+    artist: String,
+    album: String,
+    version: String,
+    duration: f64,
+    duration_diff: Option<f64>,
+    synced: String,
+    plain: String,
+    lines: Vec<(f64, String)>,
+    selected: bool,
+    instrumental: bool,
+    // bentuk backend v3.2.3: synced/plain boolean + status penolakan
+    has_synced: bool,
+    has_plain: bool,
+    rejected: String,
+    note: String,
+}
+impl LyricCandidate {
+    fn has_embedded(&self) -> bool {
+        !self.lines.is_empty() || !self.synced.trim().is_empty()
+            || !self.plain.trim().is_empty()
+    }
+    /// Selisih durasi kandidat terhadap lagu (detik, bertanda).
+    fn diff(&self, track_dur: f64) -> Option<f64> {
+        self.duration_diff.or_else(|| {
+            if self.duration > 0.0 && track_dur > 0.0 {
+                Some(self.duration - track_dur)
+            } else { None }
+        })
+    }
+}
+fn value_str(v: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        match v.get(k) {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                return s.trim().to_string();
+            }
+            Some(Value::Number(n)) => return n.to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+fn value_f64(v: &Value, keys: &[&str]) -> f64 {
+    for k in keys {
+        match v.get(k) {
+            Some(Value::Number(n)) => {
+                if let Some(x) = n.as_f64() { if x != 0.0 { return x; } }
+            }
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                if let Ok(x) = s.parse::<f64>() { if x != 0.0 { return x; } }
+                let d = parse_dur(s);
+                if d > 0.0 { return d; }
+            }
+            _ => {}
+        }
+    }
+    0.0
+}
+fn album_of_value(v: &Value) -> String {
+    let direct = value_str(v, &["albumName", "album_name"]);
+    if !direct.is_empty() { return direct; }
+    match v.get("album") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(o) if o.is_object() => value_str(o, &["name", "title"]),
+        _ => String::new(),
+    }
+}
+/// Label versi dari field API; musicVideoType dipetakan seperlunya
+/// (ATV = trek audio biasa, tidak perlu label versi).
+fn version_label(raw: &str) -> String {
+    match raw.trim() {
+        "" | "MUSIC_VIDEO_TYPE_ATV" => String::new(),
+        "MUSIC_VIDEO_TYPE_OMV" => "music video".into(),
+        "MUSIC_VIDEO_TYPE_UGC" => "user video".into(),
+        other => other.to_string(),
+    }
+}
+/// Versi lagu dari judul, mis. "… (Live)", "… - Remix", "… (Akustik)".
+/// Kata tunggal dicocokkan per token agar "Alive" tidak terbaca live.
+fn version_of_title(title: &str) -> String {
+    let lower = title.to_lowercase();
+    for phrase in ["sped up", "slowed", "radio edit", "music video",
+                   "official video"] {
+        if lower.contains(phrase) { return phrase.to_string(); }
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty())
+        .collect();
+    for (token, label) in [("nightcore", "nightcore"), ("karaoke", "karaoke"),
+        ("instrumental", "instrumental"), ("acoustic", "acoustic"),
+        ("akustik", "acoustic"), ("unplugged", "acoustic"),
+        ("live", "live"), ("remix", "remix"), ("cover", "cover"),
+        ("demo", "demo"), ("extended", "extended"),
+        ("remaster", "remaster"), ("remastered", "remaster")] {
+        if tokens.contains(&token) { return label.to_string(); }
+    }
+    String::new()
+}
+fn lyric_meta_of_value(v: &Value) -> TrackLyricMeta {
+    let mut browse = value_str(v, &["lyricsBrowseId", "lyrics_browse_id"]);
+    if browse.is_empty() {
+        // browseId umum hanya diterima bila memang tab lirik YTM
+        // (MPLYt…), bukan browseId album/artis/playlist.
+        let b = value_str(v, &["browseId"]);
+        if b.starts_with("MPLYt") { browse = b; }
+    }
+    let mut version = version_label(&value_str(v,
+        &["version", "versionLabel", "version_label"]));
+    if version.is_empty() {
+        version = version_label(&value_str(v, &["musicVideoType", "videoType"]));
+    }
+    if version.is_empty() {
+        version = version_of_title(&value_str(v, &["title"]));
+    }
+    TrackLyricMeta { lyrics_browse_id: browse,
+        album: album_of_value(v), version }
+}
+/// Tangkap metadata lirik semua lagu di satu respons API (rekursif,
+/// dibatasi jumlah node). Kunci: videoId item atau track.id.
+fn collect_track_metas(v: &Value, out: &mut HashMap<String, TrackLyricMeta>) {
+    fn walk(v: &Value, out: &mut HashMap<String, TrackLyricMeta>,
+            budget: &mut usize) {
+        if *budget == 0 { return; }
+        *budget -= 1;
+        match v {
+            Value::Object(map) => {
+                let id = value_str(v, &["videoId"]);
+                let id = if !id.is_empty() { id } else {
+                    v.get("track").map(|t| value_str(t, &["id"]))
+                        .unwrap_or_default()
+                };
+                if !id.is_empty() {
+                    let mut meta = lyric_meta_of_value(v);
+                    if let Some(t) = v.get("track") {
+                        meta.merge(&lyric_meta_of_value(t));
+                    }
+                    if !meta.lyrics_browse_id.is_empty()
+                        || !meta.album.is_empty() || !meta.version.is_empty() {
+                        out.entry(id).or_default().merge(&meta);
+                    }
+                }
+                for child in map.values() { walk(child, out, budget); }
+            }
+            Value::Array(items) => {
+                for child in items { walk(child, out, budget); }
+            }
+            _ => {}
+        }
+    }
+    let mut budget = 30_000usize;
+    walk(v, out, &mut budget);
+}
+fn lyric_candidate_of(v: &Value) -> Option<LyricCandidate> {
+    if !v.is_object() { return None; }
+    let title = value_str(v, &["title", "trackName", "track_name", "name", "song"]);
+    let mut artist = value_str(v, &["artist", "artistName", "artist_name"]);
+    if artist.is_empty() {
+        artist = v.get("artists").and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .map(|a| value_str(a, &["name", "title"])).unwrap_or_default();
+    }
+    let synced = value_str(v, &["synced", "syncedLyrics", "synced_lyrics", "lrc"]);
+    let plain = value_str(v, &["plain", "plainLyrics", "plain_lyrics", "lyrics"]);
+    let lines: Vec<(f64, String)> = v.get("lines").and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|l| {
+            let t = value_f64(l, &["t", "time", "start", "startTime"]);
+            let text = value_str(l, &["text", "line", "words"]);
+            if text.is_empty() && t == 0.0 { None } else { Some((t, text)) }
+        }).collect()).unwrap_or_default();
+    let source = value_str(v, &["source", "provider", "origin"]);
+    if source.is_empty() && title.is_empty() && synced.is_empty()
+        && plain.is_empty() && lines.is_empty() {
+        return None;
+    }
+    let album = album_of_value(v);
+    let mut version = version_label(&value_str(v,
+        &["version", "versionLabel", "version_label"]));
+    if version.is_empty() { version = version_of_title(&title); }
+    let duration = value_f64(v, &["duration", "durationSecs",
+        "durationSeconds", "dur", "lengthSeconds", "length"]);
+    let duration_diff = ["durationDiff", "duration_diff", "durationDelta",
+        "diff", "delta"].iter().find_map(|k| match v.get(k) {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        });
+    let mut fingerprint = value_str(v, &["fingerprint", "candidateId",
+        "candidate_id", "id", "key", "hash"]);
+    if fingerprint.is_empty() {
+        // fingerprint stabil dari identitas kandidat + ukuran liriknya,
+        // supaya pilihan & offset tetap menempel ke kandidat yang sama.
+        fingerprint = format!("fp-{}", core_a::fnv1a_hex(&format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}", source.to_lowercase(),
+            title.to_lowercase(), artist.to_lowercase(),
+            album.to_lowercase(), duration.round() as i64,
+            version.to_lowercase(), synced.len(), plain.len())));
+    }
+    Some(LyricCandidate {
+        has_synced: !synced.is_empty() || !lines.is_empty()
+            || v.get("synced").and_then(|x| x.as_bool()).unwrap_or(false),
+        has_plain: !plain.is_empty()
+            || v.get("plain").and_then(|x| x.as_bool()).unwrap_or(false),
+        rejected: value_str(v, &["rejected", "rejectReason", "rejectedReason"]),
+        note: value_str(v, &["note", "reason"]),
+        fingerprint, source, title, artist, album, version, duration,
+        duration_diff, synced, plain, lines,
+        selected: ["selected", "isSelected", "chosen", "active"].iter()
+            .any(|k| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false)),
+        instrumental: v.get("instrumental").and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
+}
+fn lyric_candidates_of(v: &Value) -> Vec<LyricCandidate> {
+    let mut out: Vec<LyricCandidate> = Vec::new();
+    for key in ["candidates", "lyricCandidates", "lyric_candidates",
+                "alternatives", "options"] {
+        if let Some(items) = v.get(key).and_then(|x| x.as_array()) {
+            for item in items {
+                if let Some(c) = lyric_candidate_of(item) {
+                    if !out.iter().any(|x| x.fingerprint == c.fingerprint) {
+                        out.push(c);
+                    }
+                }
+            }
+            if !out.is_empty() { break; }
+        }
+    }
+    out.truncate(12);
+    out
+}
+/// Indeks kandidat yang sedang dipakai menurut respons server:
+/// flag selected, id terpilih di level atas, indeks, kecocokan sumber,
+/// terakhir kandidat pertama (urutan server = terbaik dulu).
+fn selected_candidate_idx(cands: &[LyricCandidate], v: &Value,
+                          source: &str) -> Option<usize> {
+    if cands.is_empty() { return None; }
+    if let Some(i) = cands.iter().position(|c| c.selected) { return Some(i); }
+    let mut chosen = value_str(v, &["selectedCandidateId",
+        "selectedFingerprint", "candidateId", "fingerprint", "choice"]);
+    if chosen.is_empty() {
+        if let Some(sel) = v.get("selectedCandidate").or_else(|| v.get("selected")) {
+            chosen = value_str(sel, &["fingerprint", "candidateId", "id", "key"]);
+        }
+    }
+    if !chosen.is_empty() {
+        if let Some(i) = cands.iter().position(|c| c.fingerprint == chosen) {
+            return Some(i);
+        }
+    }
+    if let Some(i) = v.get("selectedIndex")
+        .or_else(|| v.get("selected_index"))
+        .and_then(|x| x.as_u64()).map(|x| x as usize) {
+        if i < cands.len() { return Some(i); }
+    }
+    if !source.is_empty() {
+        let matches: Vec<usize> = cands.iter().enumerate()
+            .filter(|(_, c)| c.source.eq_ignore_ascii_case(source))
+            .map(|(i, _)| i).collect();
+        if matches.len() == 1 { return Some(matches[0]); }
+    }
+    Some(0)
+}
+/// "+2,0 dtk" / "−1,5 dtk" / "durasi sama" (koma desimal Indonesia).
+fn fmt_dur_diff(diff: f64) -> String {
+    if diff.abs() < 0.05 { return "durasi sama".into(); }
+    let sign = if diff > 0.0 { "+" } else { "−" };
+    format!("{}{} dtk", sign,
+        format!("{:.1}", diff.abs()).replace('.', ","))
+}
+/// Baris aktif + baris berikut untuk strip lirik PiP (ringkas, bukan
+/// lirik penuh). Lirik polos tanpa timing: dua baris pertama.
+fn pip_lyric_lines(lyrics: &[(f64, String)], plain: &[String],
+                   pos: f64) -> (String, String) {
+    let synced: Vec<&str> = lyrics.iter()
+        .map(|(_, l)| l.trim()).filter(|l| !l.is_empty()).collect();
+    if !synced.is_empty() {
+        let timed: Vec<(f64, &str)> = lyrics.iter()
+            .map(|(t, l)| (*t, l.trim())).filter(|(_, l)| !l.is_empty())
+            .collect();
+        let active = timed.iter().rposition(|(t, _)| *t <= pos).unwrap_or(0);
+        let next = timed.get(active + 1).map(|(_, l)| l.to_string())
+            .unwrap_or_default();
+        return (timed[active].1.to_string(), next);
+    }
+    let plain: Vec<&str> = plain.iter()
+        .map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    (plain.first().map(|s| s.to_string()).unwrap_or_default(),
+     plain.get(1).map(|s| s.to_string()).unwrap_or_default())
+}
+/// Path /api/lyrics lengkap: metadata (lyricsBrowseId/album/version)
+/// dan pilihan kandidat hanya dikirim bila tersedia. Alias browseId
+/// (nama lama backend) dan candidateId/fingerprint (alias pilihan)
+/// ikut dikirim agar backend lama/baru sama-sama paham.
+fn lyrics_path(title: &str, artist: &str, duration: f64, video_id: &str,
+               meta: &TrackLyricMeta, choice: Option<&str>, offset: f32,
+               candidate_offsets: &[(String, f32)],
+               retry_ms: Option<u64>) -> String {
+    let mut p = format!(
+        "/api/lyrics?title={}&artist={}&duration={}&videoId={}&offset={}",
+        enc(title), enc(artist), duration.round() as i64,
+        enc(video_id), offset);
+    if !meta.lyrics_browse_id.is_empty() {
+        p += &format!("&lyricsBrowseId={}&browseId={}",
+            enc(&meta.lyrics_browse_id), enc(&meta.lyrics_browse_id));
+    }
+    if !meta.album.is_empty() {
+        p += &format!("&album={}", enc(&meta.album));
+    }
+    let version = if meta.version.is_empty() {
+        version_of_title(title)
+    } else { meta.version.clone() };
+    if !version.is_empty() {
+        p += &format!("&version={}", enc(&version));
+    }
+    if let Some(choice) = choice.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        p += &format!("&candidate={}&candidateId={}&fingerprint={}",
+            enc(choice), enc(choice), enc(choice));
+    }
+    // offset per kandidat: backend memakai offset fingerprint yang
+    // akhirnya terpilih, bukan offset generik kandidat lain.
+    if !candidate_offsets.is_empty() {
+        let map = candidate_offsets.iter()
+            .map(|(fp, off)| format!("{}:{}", fp, off))
+            .collect::<Vec<_>>().join(",");
+        p += &format!("&candidateOffsets={}", enc(&map));
+    }
+    if let Some(ms) = retry_ms {
+        p += &format!("&retry={}", ms);
+    }
+    p
+}
 
 // ---------- entitas (album/artis/playlist/mood) ----------
 #[derive(Clone, Debug, Default)]
@@ -371,7 +735,7 @@ enum NpTab { Lagu, Lirik, Antrean, Terkait }
 enum Msg {
     Home(Value), Charts(Value), HomeFill(Value), ChartsFill(Value),
     Search(String, String, Value), Suggest(Vec<SuggestItem>),
-    Next(String, Value), Related(Value), Lyrics(String, Value), Artist(String, Value),
+    Next(String, Value), Related(Value), Lyrics(String, u64, Value), Artist(String, Value),
     Browse(String, Value), Moods(Value), Sponsor(String, Vec<(f64, f64)>),
     Thumb(String, Vec<u8>), Prefetch(String), Dur(String, f64),
     Download(String, Result<(String, u64), String>), DownloadProgress(String, u64, u64),
@@ -384,7 +748,8 @@ enum Msg {
     UpdateProgress(u64, u64),
     UpdateDownloaded(Result<(String, u64, String, String, String), String>),
     // bagian A
-    LyricsTranslated(String, String, Result<Vec<String>, String>),
+    // (videoId, kunci cache terjemahan, bahasa, hasil)
+    LyricsTranslated(String, String, String, Result<Vec<String>, String>),
     PodcastFeed(String, Result<core_a::PodcastFeed, String>),
     LocalScanned(Vec<Track>, String),
     // integrasi item 8,10-14
@@ -501,6 +866,15 @@ struct App {
     playlist_rename_for: Option<usize>,
     lyrics_source: String,
     lyrics_for: String,
+    // v3.2.3: kandidat lirik + metadata per lagu
+    lyrics_candidates: Vec<LyricCandidate>,
+    lyrics_selected: Option<usize>,
+    lyrics_candidates_open: bool,
+    lyrics_applied_offset: f32,
+    lyrics_req_seq: u64,
+    lyrics_choice_pending: bool,
+    lyrics_browse_refetched_for: String,
+    track_lyric_meta: HashMap<String, TrackLyricMeta>,
     thumb_bytes: HashMap<String, Vec<u8>>,
     share_state: Option<ShareState>,
     pip_open: bool,
@@ -825,6 +1199,11 @@ impl App {
             browse: None, browse_loading: false,
             lib_q: String::new(), playlist_rename: String::new(), playlist_rename_for: None,
             lyrics_source: String::new(), lyrics_for: String::new(),
+            lyrics_candidates: vec![], lyrics_selected: None,
+            lyrics_candidates_open: false, lyrics_applied_offset: 0.0,
+            lyrics_req_seq: 0, lyrics_choice_pending: false,
+            lyrics_browse_refetched_for: String::new(),
+            track_lyric_meta: HashMap::new(),
             thumb_bytes: HashMap::new(), share_state: None, pip_open: false, accent_menu: false, profile_input: profile_input0, profile_prompt: profile_prompt0,
             reduced_motion, sleep_input,
             backup_path: data.join(migrate::backup_filename()).to_string_lossy().to_string(),
@@ -906,6 +1285,12 @@ impl App {
                 "downloads" => { app.page = Page::Library; app.lib_tab = 2; }
                 "saved" => { app.page = Page::Library; app.lib_tab = 3; }
                 "lyrics" => { app.np_tab = NpTab::Lirik; app.store.karaoke = true; }
+                "lyrics-candidates" => {
+                    app.np_tab = NpTab::Lirik; app.store.karaoke = true;
+                    app.lyrics_candidates_open = true;
+                }
+                "pip-lyrics-on" => { app.pip_open = true; app.store.pip_lyrics = true; }
+                "pip-lyrics-off" => { app.pip_open = true; app.store.pip_lyrics = false; }
                 "charts" => { app.page = Page::Charts; app.load_charts(); }
                 "settings" => { app.page = Page::Settings; }
                 "integrations" => { app.page = Page::Settings; app.shot_integrations = "all".into(); }
@@ -941,6 +1326,36 @@ impl App {
         app
     }
 
+    /// Lirik + kandidat contoh HANYA mode screenshot v3.2.3
+    /// (lyrics-candidates / pip / pip-lyrics-on / pip-lyrics-off).
+    fn seed_demo_candidates(&mut self) {
+        self.lyrics_loading = false;
+        self.lyrics = vec![
+            (0.0, "Di bawah langit senja kita berjanji".into()),
+            (4.0, "Menjaga cerita yang takkan pergi".into()),
+            (8.0, "Walau waktu terus berlari".into()),
+            (12.0, "Namamu tetap di hati ini".into()),
+        ];
+        self.lyrics_source = "LRCLIB".into();
+        let cand = |fp: &str, source: &str, version: &str, album: &str,
+                    dur: f64, selected: bool| LyricCandidate {
+            fingerprint: fp.into(), source: source.into(),
+            title: "사랑해 (Saranghae)".into(), artist: "Contoh Artis".into(),
+            album: album.into(), version: version.into(), duration: dur,
+            duration_diff: None, synced: String::new(), plain: String::new(),
+            lines: vec![], selected, instrumental: false,
+            has_synced: true, has_plain: true,
+            rejected: String::new(), note: String::new(),
+        };
+        self.lyrics_candidates = vec![
+            cand("demo-lrclib", "LRCLIB", "original", "Album Senja", 214.0, true),
+            cand("demo-ytm", "YouTube Music", "original", "Album Senja", 214.0, false),
+            cand("demo-netease-live", "NetEase", "live", "", 226.0, false),
+            cand("demo-textyl", "Textyl", "acoustic", "", 209.0, false),
+        ];
+        self.lyrics_selected = Some(0);
+    }
+
     /// Data contoh HANYA mode screenshot (ADIPLAY_NATIVE_SHOT) agar halaman
     /// baru bisa difoto tanpa akun/jaringan. Tidak dipakai di mode normal.
     fn seed_shot_demo(&mut self) {
@@ -969,6 +1384,9 @@ impl App {
                     "Halo, dunia".into(), "Halo, temanku".into(), "Cintaku".into(),
                 ];
                 self.refresh_lyric_roman();
+            }
+            "lyrics-candidates" | "pip" | "pip-lyrics-on" | "pip-lyrics-off" => {
+                self.seed_demo_candidates();
             }
             "podcast" => {
                 self.store.podcasts = vec![store::PodcastSub {
@@ -1404,15 +1822,140 @@ impl App {
         self.store.save();
         self.persist_last = std::time::Instant::now();
     }
+    /// Metadata lirik lagu ini: yang tertangkap dari API, ditambah
+    /// album lagu lokal (tersimpan sebagai "artis • album") dan versi
+    /// dari judul bila belum ada.
+    fn lyric_meta_for(&self, t: &Track) -> TrackLyricMeta {
+        let mut meta = self.track_lyric_meta.get(&t.id).cloned()
+            .unwrap_or_default();
+        if meta.album.is_empty() && t.id.starts_with("localfile:") {
+            if let Some((_, album)) = t.artist.rsplit_once(" • ") {
+                meta.album = album.trim().to_string();
+            }
+        }
+        if meta.version.is_empty() {
+            meta.version = version_of_title(&t.title);
+        }
+        meta
+    }
+    fn note_track_metas(&mut self, v: &Value) {
+        collect_track_metas(v, &mut self.track_lyric_meta);
+        // jangan membengkak: pertahankan lagu yang relevan saja
+        if self.track_lyric_meta.len() > 800 {
+            let mut keep: std::collections::HashSet<String> =
+                self.queue.iter().map(|t| t.id.clone()).collect();
+            if let Some(c) = &self.current { keep.insert(c.id.clone()); }
+            keep.extend(self.store.favorites.iter().map(|t| t.id.clone()));
+            self.track_lyric_meta.retain(|id, _| keep.contains(id));
+        }
+    }
+    fn selected_lyric_fingerprint(&self) -> Option<String> {
+        self.lyrics_selected
+            .and_then(|i| self.lyrics_candidates.get(i))
+            .map(|c| c.fingerprint.clone())
+    }
     fn fetch_lyrics(&mut self, t: &Track, retry: bool) {
         self.lyrics_loading = true;
         self.lyrics_for = t.id.clone();
+        self.lyrics_req_seq += 1;
+        let seq = self.lyrics_req_seq;
         let id = t.id.clone();
-        let offset = self.store.lyric_offset(&t.id);
-        let extra = if retry { format!("&retry={}", store::now_ms()) } else { String::new() };
-        self.api(format!("/api/lyrics?title={}&artist={}&duration={}&videoId={}&offset={}{}",
-            enc(&t.title), enc(&t.artist), t.dur as i64, enc(&t.id), offset, extra),
-            move |v| Msg::Lyrics(id, v));
+        let meta = self.lyric_meta_for(t);
+        let choice = self.store.lyric_choice(&t.id).map(|s| s.to_string());
+        // offset milik kandidat pilihan (bukan kandidat lain)
+        let offset = self.store.lyric_offset_for(&t.id, choice.as_deref());
+        self.lyrics_applied_offset = offset;
+        // peta offset semua kandidat lagu ini (pilihan di depan, maks 24)
+        let prefix = format!("{}|", t.id);
+        let mut cand_offsets: Vec<(String, f32)> = Vec::new();
+        if let Some(ch) = &choice {
+            cand_offsets.push((ch.clone(), offset));
+        }
+        for (key, off) in &self.store.lyric_candidate_offsets {
+            if let Some(fp) = key.strip_prefix(&prefix) {
+                if !cand_offsets.iter().any(|(f, _)| f == fp) {
+                    cand_offsets.push((fp.to_string(), *off));
+                }
+            }
+            if cand_offsets.len() >= 24 { break; }
+        }
+        let path = lyrics_path(&t.title, &t.artist, self.dur_hint_for(t),
+            &t.id, &meta, choice.as_deref(), offset, &cand_offsets,
+            if retry { Some(store::now_ms()) } else { None });
+        self.api(path, move |v| Msg::Lyrics(id, seq, v));
+    }
+    /// Terapkan lirik tertanam satu kandidat secara lokal (tanpa
+    /// jaringan), dengan offset khusus kandidat itu.
+    fn apply_candidate_local(&mut self, cand: &LyricCandidate, video_id: &str) {
+        let offset = self.store.lyric_offset_for(video_id,
+            Some(&cand.fingerprint));
+        if !cand.lines.is_empty() {
+            // lines tertanam dianggap sudah termasuk offset permintaan
+            // terakhir; geser ke offset kandidat ini.
+            let delta = (offset - self.lyrics_applied_offset) as f64;
+            self.lyrics = cand.lines.iter()
+                .map(|(t, l)| ((t + delta).max(0.0), l.clone())).collect();
+            self.lyrics_plain.clear();
+        } else if !cand.synced.trim().is_empty() {
+            self.lyrics = parse_lrc(&cand.synced).into_iter()
+                .map(|(t, l)| ((t + offset as f64).max(0.0), l)).collect();
+            self.lyrics_plain.clear();
+        } else {
+            self.lyrics.clear();
+            self.lyrics_plain = cand.plain.lines()
+                .map(|l| l.to_string()).collect();
+        }
+        self.lyrics_source = if cand.source.is_empty() {
+            "Kandidat lirik".into()
+        } else { cand.source.clone() };
+        self.lyrics_applied_offset = offset;
+        self.lyrics_loading = false;
+        self.lyrics_translated.clear();
+        self.refresh_lyric_roman();
+        if !self.store.lyric_translate.is_empty() {
+            self.fetch_lyric_translation();
+        }
+    }
+    /// Pengguna memilih kandidat lewat "Lirik tidak pas?": pilihan
+    /// disimpan per videoId, offset efektif kandidat itu distabilkan
+    /// ke map per-fingerprint, lalu lirik diganti (lokal bila tertanam,
+    /// selain itu minta ulang ke /api/lyrics dengan pilihan tersebut).
+    fn choose_lyric_candidate(&mut self, idx: usize) {
+        let Some(cur) = self.current.clone() else { return };
+        let Some(cand) = self.lyrics_candidates.get(idx).cloned() else {
+            return;
+        };
+        if self.lyrics_selected == Some(idx)
+            && self.store.lyric_choice(&cur.id) == Some(cand.fingerprint.as_str()) {
+            self.lyrics_candidates_open = false;
+            return;
+        }
+        // hitung offset SEBELUM pilihan diganti: kandidat baru tidak
+        // mewarisi geseran kandidat sebelumnya.
+        let eff = self.store.lyric_offset_for(&cur.id, Some(&cand.fingerprint));
+        self.store.set_lyric_choice(&cur.id, &cand.fingerprint);
+        self.store.set_lyric_offset_for(&cur.id, Some(&cand.fingerprint), eff);
+        self.store.save();
+        self.lyrics_selected = Some(idx);
+        self.lyrics_candidates_open = false;
+        if cand.has_embedded() {
+            self.apply_candidate_local(&cand, &cur.id);
+            self.toast(format!("Lirik diganti: {}",
+                if cand.source.is_empty() { "kandidat pilihan" } else { &cand.source }));
+        } else {
+            self.lyrics_choice_pending = true;
+            self.fetch_lyrics(&cur, false);
+            self.toast("Mengganti lirik ke kandidat pilihan…");
+        }
+    }
+    /// Kembali ke kandidat otomatis pilihan server.
+    fn clear_lyric_choice(&mut self) {
+        let Some(cur) = self.current.clone() else { return };
+        self.store.set_lyric_choice(&cur.id, "");
+        self.store.save();
+        self.lyrics_candidates_open = false;
+        self.fetch_lyrics(&cur, false);
+        self.toast("Lirik kembali otomatis (pilihan server)");
     }
     fn fetch_sponsor(&mut self, id: &str) {
         if !self.store.sponsorblock { return; }
@@ -1505,7 +2048,10 @@ impl App {
         let lang = self.store.lyric_translate.clone();
         if lang.is_empty() { self.lyrics_translated.clear(); return; }
         let Some(cur) = self.current.clone() else { return };
-        let key = format!("{}|{}", cur.id, lang);
+        // cache per kandidat: ganti kandidat = teks lain, terjemahan
+        // kandidat sebelumnya tidak boleh dipakai lagi.
+        let fp = self.selected_lyric_fingerprint().unwrap_or_default();
+        let key = format!("{}|{}|{}", cur.id, fp, lang);
         if let Some(cached) = self.store.lyric_translations.get(&key).cloned() {
             self.lyrics_translated = cached;
             return;
@@ -1519,7 +2065,7 @@ impl App {
         let id = cur.id.clone();
         std::thread::spawn(move || {
             let res = translate_lines(&lines, &lang);
-            let _ = tx.send(Msg::LyricsTranslated(id, lang, res));
+            let _ = tx.send(Msg::LyricsTranslated(id, key, lang, res));
         });
     }
     fn refresh_lyric_roman(&mut self) {
@@ -1664,6 +2210,11 @@ impl App {
         self.lyrics.clear();
         self.lyrics_plain.clear();
         self.lyrics_source.clear();
+        self.lyrics_candidates.clear();
+        self.lyrics_selected = None;
+        self.lyrics_candidates_open = false;
+        self.lyrics_applied_offset = 0.0;
+        self.lyrics_browse_refetched_for.clear();
         self.ended_handled_for.clear();
         self.track_change_at = std::time::Instant::now();
         if record {
@@ -2311,6 +2862,15 @@ fn icon(p: &egui::Painter, kind: Ic, c: Pos2, s: f32, col: Color32) {
 impl App {
     fn handle_msgs(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
+            // v3.2.3: tangkap album/versi/lyricsBrowseId dari respons
+            // API mana pun sebelum isinya dipakai halaman.
+            match &m {
+                Msg::Home(v) | Msg::HomeFill(v) | Msg::Charts(v)
+                | Msg::ChartsFill(v) | Msg::Search(_, _, v)
+                | Msg::Next(_, v) | Msg::Related(v) | Msg::Artist(_, v)
+                | Msg::Browse(_, v) => self.note_track_metas(v),
+                _ => {}
+            }
             match m {
                 Msg::Home(v) => {
                     self.home_entities = entity_sections_of(&v);
@@ -2418,6 +2978,17 @@ impl App {
                         bp.sections = entity_sections_of(&v);
                         bp.saveable = v.get("saveable").and_then(|x| x.as_bool())
                             .unwrap_or(["album", "playlist", "artist"].contains(&bp.kind.as_str()));
+                        // halaman album: judul halaman = album semua lagunya
+                        if bp.kind == "album" && !bp.title.is_empty() {
+                            let album = bp.title.clone();
+                            for t in &bp.tracks {
+                                let meta = self.track_lyric_meta
+                                    .entry(t.id.clone()).or_default();
+                                if meta.album.is_empty() {
+                                    meta.album = album.clone();
+                                }
+                            }
+                        }
                         self.browse = Some(bp);
                     }
                 }
@@ -2440,6 +3011,19 @@ impl App {
                         }
                     }
                     if self.current.as_ref().map(|c| &c.id) == Some(&id) {
+                        // lyricsBrowseId tab lirik YTM baru diketahui dari
+                        // /api/next: simpan, lalu minta lirik sekali lagi
+                        // dengannya (permintaan pertama jalan paralel).
+                        let mut browse_new = false;
+                        if let Some(lb) = v.get("lyricsBrowseId")
+                            .and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                            let meta = self.track_lyric_meta
+                                .entry(id.clone()).or_default();
+                            if meta.lyrics_browse_id != lb {
+                                meta.lyrics_browse_id = lb.to_string();
+                                browse_new = true;
+                            }
+                        }
                         // durasi asli dari antrean next (hasil cari sering tanpa durasi)
                         if let Some(sel) = q.iter().find(|t| t.id == id) {
                             if sel.dur > 0.0 { self.learn_dur(&id, sel.dur); }
@@ -2453,6 +3037,13 @@ impl App {
                             }
                         }
                         self.refresh_preload();
+                        if browse_new
+                            && self.lyrics_browse_refetched_for != id {
+                            self.lyrics_browse_refetched_for = id.clone();
+                            if let Some(cur) = self.current.clone() {
+                                self.fetch_lyrics(&cur, false);
+                            }
+                        }
                     }
                 }
                 Msg::Related(v) => {
@@ -2464,35 +3055,115 @@ impl App {
                         if !rel.is_empty() { self.related = rel; }
                     }
                 }
-                Msg::Lyrics(id, v) => {
-                    if self.current.as_ref().map(|c| &c.id) == Some(&id) {
+                Msg::Lyrics(id, seq, v) => {
+                    // respons basi (permintaan lebih baru sudah jalan,
+                    // mis. refetch setelah lyricsBrowseId diketahui)
+                    // tidak boleh menimpa hasil terbaru.
+                    if seq == self.lyrics_req_seq
+                        && self.current.as_ref().map(|c| &c.id) == Some(&id) {
                         self.lyrics_loading = false;
-                        self.lyrics_source = v.get("source").and_then(|x| x.as_str())
+                        let source = v.get("source").and_then(|x| x.as_str())
                             .unwrap_or("").to_string();
-                        // lines[] dari API baru (timing + offset sudah diterapkan)
-                        let mut lines: Vec<(f64, String)> = v.get("lines")
-                            .and_then(|x| x.as_array()).map(|a| {
-                                a.iter().filter_map(|l| {
-                                    Some((l.get("t")?.as_f64()?,
-                                          l.get("text")?.as_str()?.to_string()))
-                                }).collect()
-                            }).unwrap_or_default();
-                        if lines.is_empty() {
-                            if let Some(syn) = v.get("synced").and_then(|x| x.as_str()) {
-                                let off = self.store.lyric_offset(&id) as f64;
-                                lines = parse_lrc(syn).into_iter()
-                                    .map(|(t, l)| ((t + off).max(0.0), l)).collect();
+                        let candidates = lyric_candidates_of(&v);
+                        let mut selected = selected_candidate_idx(
+                            &candidates, &v, &source);
+                        self.lyrics_candidates = candidates;
+                        self.lyrics_selected = selected;
+                        // offset yang benar-benar diterapkan server
+                        // (candidateOffsets bisa menang atas offset=)
+                        if let Some(off) = v.get("offset")
+                            .and_then(|x| x.as_f64()) {
+                            self.lyrics_applied_offset = off as f32;
+                        }
+                        // pilihan tersimpan yang belum dihormati server
+                        // tetap diterapkan bila liriknya tertanam.
+                        let mut applied_local = false;
+                        if let Some(choice) = self.store.lyric_choice(&id)
+                            .map(|s| s.to_string()) {
+                            if let Some(ci) = self.lyrics_candidates.iter()
+                                .position(|c| c.fingerprint == choice) {
+                                if selected != Some(ci)
+                                    && self.lyrics_candidates[ci].has_embedded() {
+                                    let cand = self.lyrics_candidates[ci].clone();
+                                    self.lyrics_selected = Some(ci);
+                                    selected = Some(ci);
+                                    self.apply_candidate_local(&cand, &id);
+                                    applied_local = true;
+                                }
                             }
                         }
-                        self.lyrics = lines;
-                        if self.lyrics.is_empty() {
-                            if let Some(p) = v.get("plain").and_then(|x| x.as_str()) {
-                                self.lyrics_plain = p.lines().map(|l| l.to_string()).collect();
+                        if !applied_local {
+                            self.lyrics_source = source;
+                            // lines[] dari API (timing + offset permintaan
+                            // sudah diterapkan server)
+                            let mut lines: Vec<(f64, String)> = v.get("lines")
+                                .and_then(|x| x.as_array()).map(|a| {
+                                    a.iter().filter_map(|l| {
+                                        Some((l.get("t")?.as_f64()?,
+                                              l.get("text")?.as_str()?.to_string()))
+                                    }).collect()
+                                }).unwrap_or_default();
+                            if lines.is_empty() {
+                                if let Some(syn) = v.get("synced")
+                                    .and_then(|x| x.as_str()) {
+                                    let off = self.lyrics_applied_offset as f64;
+                                    lines = parse_lrc(syn).into_iter()
+                                        .map(|(t, l)| ((t + off).max(0.0), l))
+                                        .collect();
+                                }
+                            }
+                            // server memilih kandidat lain dari yang
+                            // diminta: geser ke offset kandidat itu.
+                            if let Some(si) = selected {
+                                if let Some(cand) =
+                                    self.lyrics_candidates.get(si) {
+                                    let eff = self.store.lyric_offset_for(
+                                        &id, Some(&cand.fingerprint));
+                                    let delta = (eff
+                                        - self.lyrics_applied_offset) as f64;
+                                    if delta.abs() > 0.001 {
+                                        for (t, _) in lines.iter_mut() {
+                                            *t = (*t + delta).max(0.0);
+                                        }
+                                    }
+                                    self.lyrics_applied_offset = eff;
+                                }
+                            }
+                            self.lyrics = lines;
+                            self.lyrics_plain.clear();
+                            if self.lyrics.is_empty() {
+                                if let Some(p) = v.get("plain")
+                                    .and_then(|x| x.as_str()) {
+                                    self.lyrics_plain = p.lines()
+                                        .map(|l| l.to_string()).collect();
+                                }
+                            }
+                            self.lyrics_translated.clear();
+                            self.refresh_lyric_roman();
+                            if !self.store.lyric_translate.is_empty() {
+                                self.fetch_lyric_translation();
                             }
                         }
-                        self.refresh_lyric_roman();
-                        if !self.store.lyric_translate.is_empty() {
-                            self.fetch_lyric_translation();
+                        if self.lyrics_choice_pending {
+                            self.lyrics_choice_pending = false;
+                            let choice = self.store.lyric_choice(&id)
+                                .map(|s| s.to_string());
+                            let honored = choice.as_ref().map(|ch| {
+                                self.lyrics_selected.map(|si| {
+                                    self.lyrics_candidates.get(si)
+                                        .map(|c| &c.fingerprint) == Some(ch)
+                                }).unwrap_or(false)
+                            }).unwrap_or(false);
+                            if honored {
+                                let src = if self.lyrics_source.is_empty() {
+                                    "kandidat pilihan".to_string()
+                                } else { self.lyrics_source.clone() };
+                                self.toast(format!("Lirik diganti: {}", src));
+                            } else if choice.is_some() {
+                                // jangan pura-pura berhasil: pilihan
+                                // tersimpan, server belum memakainya.
+                                self.toast("Server belum memakai kandidat itu; pilihanmu tetap disimpan");
+                            }
                         }
                     }
                 }
@@ -2511,14 +3182,14 @@ impl App {
                         self.prefetch_warm.insert(id, std::time::Instant::now());
                     }
                 }
-                Msg::LyricsTranslated(id, lang, res) => {
+                Msg::LyricsTranslated(id, key, lang, res) => {
                     self.lyrics_translate_loading = false;
                     if self.current.as_ref().map(|c| &c.id) == Some(&id)
                         && self.store.lyric_translate == lang {
                         match res {
                             Ok(lines) => {
                                 self.store.lyric_translations
-                                    .insert(format!("{}|{}", id, lang), lines.clone());
+                                    .insert(key, lines.clone());
                                 // cache jangan membengkak
                                 while self.store.lyric_translations.len() > 60 {
                                     if let Some(k) = self.store.lyric_translations.keys().next().cloned() {
@@ -3290,6 +3961,9 @@ fn hover_label(id: &str) -> String {
         ("mix", "Mix untukmu"), ("mood", "Jelajahi mood & genre"),
         ("q", "Antrean"), ("pl", "Playlist"), ("upd", "Pembaruan"), ("set", "Pengaturan"),
         ("voice", "Cari dengan suara"), ("pip", "Jendela melayang"),
+        ("lyr-not-fit", "Lirik tidak pas? Pilih kandidat lain"),
+        ("lyr-cand-auto", "Kembali ke lirik otomatis pilihan server"),
+        ("lyr-cand", "Pakai lirik kandidat ini"),
         ("lyr", "Lompat ke baris lirik ini"), ("menu", "Menu lagu"),
         ("share", "Bagikan"), ("dl", "Unduhan"), ("browse", "Halaman album/artis/playlist"),
         ("stats", "Statistik dengar"), ("acc", "Tema warna"),
@@ -6681,8 +7355,14 @@ impl App {
         // kontrol lirik: karaoke, layar penuh, offset, sumber, coba lagi, bagikan
         let mut y = rect.top();
         let cur = self.current.clone();
-        let offset = cur.as_ref().map(|c| self.store.lyric_offset(&c.id)).unwrap_or(0.0);
+        // offset milik kandidat yang sedang dipakai (per fingerprint)
+        let sel_fp = self.selected_lyric_fingerprint();
+        let offset = cur.as_ref().map(|c| {
+            self.store.lyric_offset_for(&c.id, sel_fp.as_deref())
+        }).unwrap_or(0.0);
         let mut act: Option<&str> = None;
+        let mut cand_act: Option<usize> = None;
+        let mut cand_auto_act = false;
         {
             let mut bx = rect.left();
             let karaoke_label = if karaoke { "Karaoke NYALA" } else { "Karaoke" };
@@ -6754,6 +7434,174 @@ impl App {
                 pal.fg_a(150));
             y += 20.0;
         }
+        // v3.2.3: "Lirik tidak pas?" — daftar kandidat dari server
+        // (sumber, versi/album, durasi + selisihnya terhadap lagu).
+        {
+            let open = self.lyrics_candidates_open;
+            let label = if open {
+                "Lirik tidak pas? Tutup kandidat".to_string()
+            } else if self.lyrics_candidates.len() > 1 {
+                format!("Lirik tidak pas? {} kandidat lain",
+                    self.lyrics_candidates.len() - 1)
+            } else {
+                "Lirik tidak pas? Pilih kandidat lain".to_string()
+            };
+            let br = Rect::from_min_size(Pos2::new(rect.left(), y),
+                Vec2::new(w, 34.0));
+            if self.pill(ui, br, &label,
+                if open { pal.accent } else { pal.fg_a(36) },
+                if open { Color32::BLACK } else { pal.fg() },
+                fid(12.5, 700), "lyr-not-fit".into()) {
+                self.lyrics_candidates_open = !open;
+            }
+            y += 42.0;
+            if self.lyrics_candidates_open {
+                let cands = self.lyrics_candidates.clone();
+                let selected = self.lyrics_selected;
+                let chosen = cur.as_ref()
+                    .and_then(|c| self.store.lyric_choice(&c.id))
+                    .map(|s| s.to_string());
+                let track_dur = cur.as_ref()
+                    .map(|c| self.dur_hint_for(c)).unwrap_or(0.0);
+                // baris "Otomatis" + kandidat; panel dibatasi tingginya
+                // dan bisa digeser bila kandidatnya banyak.
+                let rows = cands.len() + 1;
+                let panel_h = (rows as f32 * 54.0 + 8.0).min(248.0)
+                    .min((rect.bottom() - y - 60.0).max(70.0));
+                let panel = Rect::from_min_size(
+                    Pos2::new(rect.left(), y), Vec2::new(w, panel_h));
+                rrect(&p, panel, 12.0, pal.fg_a(22));
+                rrect_stroke(&p, panel, 12.0, Stroke::new(1.0, pal.fg_a(40)));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(panel.shrink(6.0)));
+                child.set_clip_rect(panel);
+                egui::ScrollArea::vertical()
+                    .id_salt("lyr-candidates-scroll")
+                    .show(&mut child, |ui| {
+                        let cw = ui.available_width();
+                        let p = ui.painter().clone();
+                        // otomatis (pilihan server)
+                        let (r, _) = ui.allocate_exact_size(
+                            Vec2::new(cw, 48.0), Sense::hover());
+                        if chosen.is_none() {
+                            rrect(&p, r, 10.0, Color32::from_rgba_unmultiplied(
+                                pal.accent.r(), pal.accent.g(),
+                                pal.accent.b(), 36));
+                        }
+                        draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 7.0),
+                            "Otomatis", fid(13.5, 800), pal.fg());
+                        draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 27.0),
+                            if chosen.is_none() {
+                                "Pilihan server • sedang dipakai"
+                            } else { "Pilihan server" },
+                            fid(11.5, 400), pal.fg_a(170));
+                        if self.hit(ui, r, "lyr-cand-auto".into()).clicked() {
+                            cand_auto_act = true;
+                        }
+                        if cands.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(cw, 48.0), Sense::hover());
+                            draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 7.0),
+                                if loading { "Memuat kandidat…" }
+                                else { "Belum ada kandidat lain" },
+                                fid(13.5, 700), pal.fg_a(200));
+                            draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 27.0),
+                                "Server belum memberi kandidat lain untuk lagu ini.",
+                                fid(11.5, 400), pal.fg_a(150));
+                        }
+                        for (i, cand) in cands.iter().enumerate() {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(cw, 54.0), Sense::hover());
+                            let is_sel = selected == Some(i);
+                            if is_sel {
+                                rrect(&p, r, 10.0,
+                                    Color32::from_rgba_unmultiplied(
+                                        pal.accent.r(), pal.accent.g(),
+                                        pal.accent.b(), 44));
+                                rrect_stroke(&p, r, 10.0,
+                                    Stroke::new(1.0, pal.accent));
+                            }
+                            let source = if cand.source.is_empty() {
+                                "Sumber lain".to_string()
+                            } else { cand.source.clone() };
+                            let mut head = source.clone();
+                            if cand.version == "original" {
+                                head += " • versi asli";
+                            } else if !cand.version.is_empty() {
+                                head += &format!(" • {}", cand.version);
+                            }
+                            if cand.instrumental {
+                                head += " • instrumental";
+                            }
+                            if is_sel { head += " • Dipakai"; }
+                            // kanan: durasi kandidat + selisih vs lagu
+                            // (backend bisa hanya memberi selisihnya)
+                            let dur_label = if cand.duration > 0.0 {
+                                match cand.diff(track_dur) {
+                                    Some(d) if d.abs() < 0.05 => format!(
+                                        "{} • sama", fmt_t(cand.duration)),
+                                    Some(d) => format!("{} ({})",
+                                        fmt_t(cand.duration), fmt_dur_diff(d)),
+                                    None => fmt_t(cand.duration),
+                                }
+                            } else {
+                                match cand.diff(track_dur) {
+                                    Some(d) => fmt_dur_diff(d),
+                                    None => "durasi —".to_string(),
+                                }
+                            };
+                            let dur_w = text_w(&p, &dur_label, fid(11.5, 700));
+                            draw_text(&p,
+                                Pos2::new(r.right() - 12.0 - dur_w, r.top() + 8.0),
+                                &dur_label, fid(11.5, 700),
+                                if is_sel { pal.accent } else { pal.fg_a(190) });
+                            draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 7.0),
+                                &trunc(&p, &head, fid(13.5, 800),
+                                    cw - dur_w - 36.0),
+                                fid(13.5, 800), pal.fg());
+                            let mut sub = if !cand.title.is_empty()
+                                || !cand.artist.is_empty() {
+                                let mut s = cand.title.clone();
+                                if !cand.artist.is_empty() {
+                                    if !s.is_empty() { s += " — "; }
+                                    s += &cand.artist;
+                                }
+                                if !cand.album.is_empty() {
+                                    s += &format!(" • {}", cand.album);
+                                }
+                                s
+                            } else if !cand.album.is_empty() {
+                                cand.album.clone()
+                            } else if cand.has_synced {
+                                "Lirik timing".to_string()
+                            } else if cand.has_plain {
+                                "Lirik teks (tanpa timing)".to_string()
+                            } else {
+                                "Ketuk untuk memakai lirik ini".to_string()
+                            };
+                            if !cand.rejected.is_empty() {
+                                sub = format!("Ditolak: {}", cand.rejected);
+                            } else if !cand.note.is_empty()
+                                && !sub.contains(&cand.note) {
+                                sub += &format!(" • {}", cand.note);
+                            }
+                            draw_text(&p, Pos2::new(r.left() + 12.0, r.top() + 29.0),
+                                &trunc(&p, &sub, fid(11.5, 400), cw - 24.0),
+                                fid(11.5, 400),
+                                if cand.rejected.is_empty() {
+                                    pal.fg_a(170)
+                                } else { pal.fg_a(120) });
+                            // kandidat ditolak server tidak bisa dipilih
+                            if cand.rejected.is_empty()
+                                && self.hit(ui, r, format!("lyr-cand-{}", i))
+                                    .clicked() {
+                                cand_act = Some(i);
+                            }
+                        }
+                    });
+                y += panel_h + 10.0;
+            }
+        }
         match act {
             Some("karaoke") => {
                 self.store.karaoke = !self.store.karaoke;
@@ -6792,8 +7640,11 @@ impl App {
             Some("offset-") | Some("offset+") => {
                 if let Some(c) = cur.clone() {
                     let delta = if act == Some("offset+") { 0.1 } else { -0.1 };
-                    let new_off = self.store.set_lyric_offset(&c.id, offset + delta);
+                    // disimpan per fingerprint kandidat yang dipakai
+                    let new_off = self.store.set_lyric_offset_for(
+                        &c.id, sel_fp.as_deref(), offset + delta);
                     self.store.save();
+                    self.lyrics_applied_offset = new_off;
                     for (t, _) in self.lyrics.iter_mut() {
                         *t = (*t + delta as f64).max(0.0);
                     }
@@ -6817,6 +7668,17 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if cand_auto_act {
+            if cur.as_ref().and_then(|c| self.store.lyric_choice(&c.id))
+                .is_some() {
+                self.clear_lyric_choice();
+            } else {
+                self.lyrics_candidates_open = false;
+            }
+        }
+        if let Some(i) = cand_act {
+            self.choose_lyric_candidate(i);
         }
         let content = Rect::from_min_max(Pos2::new(rect.left(), y), rect.max);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
@@ -7526,15 +8388,26 @@ impl App {
         if !self.pip_open { self.pip_was_open = false; return; }
         let cur = self.current.clone();
         let st = self.player.snapshot();
+        // v3.2.3: strip lirik ringkas (baris aktif + berikutnya) hanya
+        // bila dinyalakan; mati = PiP bersih persis seperti sebelumnya.
+        let pip_lyrics = self.store.pip_lyrics;
+        let disp_pos = if self.player_started { st.pos } else { self.restore_pos };
+        let (pip_active, pip_next) = if pip_lyrics {
+            pip_lyric_lines(&self.lyrics, &self.lyrics_plain, disp_pos)
+        } else { (String::new(), String::new()) };
+        let pip_loading = self.lyrics_loading;
+        let pip_h = if pip_lyrics { 204.0 } else { 124.0 };
         let mut builder = egui::ViewportBuilder::default()
             .with_title("AdiPlay PiP")
-            .with_inner_size([372.0, 124.0])
-            .with_min_inner_size([300.0, 104.0])
+            .with_inner_size([372.0, pip_h])
+            .with_min_inner_size([300.0, if pip_lyrics { 184.0 } else { 104.0 }])
             .with_always_on_top()
             .with_decorations(false)
             .with_resizable(true);
         if !self.pip_was_open {
-            if let Some(pos) = self.store.fw_pos {
+            if self.shot.is_some() {
+                builder = builder.with_position(Pos2::new(1320.0, 620.0));
+            } else if let Some(pos) = self.store.fw_pos {
                 builder = builder.with_position(Pos2::new(pos[0], pos[1]));
             }
             self.pip_was_open = true;
@@ -7573,11 +8446,42 @@ impl App {
                             }
                             let tx = cov.right() + 14.0;
                             draw_text(&p, Pos2::new(tx, full.top() + 18.0),
-                                &trunc(&p, &cur.title, fid(15.5, 800), full.width() - 130.0),
+                                &trunc(&p, &cur.title, fid(15.5, 800), full.width() - 176.0),
                                 fid(15.5, 800), pal2.text);
                             draw_text(&p, Pos2::new(tx, full.top() + 42.0),
-                                &trunc(&p, &cur.artist, fid(13.0, 400), full.width() - 130.0),
+                                &trunc(&p, &cur.artist, fid(13.0, 400), full.width() - 176.0),
                                 fid(13.0, 400), pal2.muted);
+                            // strip lirik ringkas: HANYA baris aktif +
+                            // baris berikut kecil, bukan lirik penuh.
+                            if pip_lyrics {
+                                let strip = Rect::from_min_size(
+                                    Pos2::new(full.left() + 14.0, full.top() + 94.0),
+                                    Vec2::new(full.width() - 28.0, 46.0));
+                                rrect(&p, strip, 10.0, pal2.card2);
+                                rrect(&p, Rect::from_min_size(
+                                    Pos2::new(strip.left() + 10.0, strip.top() + 9.0),
+                                    Vec2::new(4.0, strip.height() - 18.0)),
+                                    2.0, pal2.accent);
+                                let active_label = if !pip_active.is_empty() {
+                                    pip_active.clone()
+                                } else if pip_loading {
+                                    "Memuat lirik…".to_string()
+                                } else {
+                                    "Lirik belum ditemukan".to_string()
+                                };
+                                draw_text(&p,
+                                    Pos2::new(strip.left() + 24.0, strip.top() + 6.0),
+                                    &trunc(&p, &active_label, fid(14.5, 700),
+                                        strip.width() - 38.0),
+                                    fid(14.5, 700), pal2.text);
+                                if !pip_next.is_empty() {
+                                    draw_text(&p,
+                                        Pos2::new(strip.left() + 24.0, strip.top() + 27.0),
+                                        &trunc(&p, &pip_next, fid(12.0, 400),
+                                            strip.width() - 38.0),
+                                        fid(12.0, 400), pal2.muted);
+                                }
+                            }
                             // progres tipis
                             let dur = self.current_dur(&st);
                             let frac = if dur > 0.0 { (st.pos / dur) as f32 } else { 0.0 };
@@ -7589,23 +8493,33 @@ impl App {
                         } else {
                             draw_text(&p, Pos2::new(full.left() + 16.0, full.top() + 20.0),
                                 "Belum ada lagu diputar", fid(15.0, 700), pal2.text);
+                            if pip_lyrics {
+                                draw_text(&p, Pos2::new(full.left() + 16.0, full.top() + 100.0),
+                                    "Lirik tampil di sini saat lagu diputar",
+                                    fid(12.5, 400), pal2.muted);
+                            }
                         }
                         // tombol: prev/play/next/tutup (interact manual, tanpa &mut self)
                         let cy = full.bottom() - 44.0;
                         let cx = full.center().x + 40.0;
                         let mut btn = |ui: &egui::Ui, c: Pos2, ic: Ic, name: &'static str,
+                                       col: Color32,
                                        action: &mut Option<&str>| {
                             let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(40.0)),
                                 egui::Id::new(format!("pip-{}", name)), Sense::click())
                                 .on_hover_text(match name {
                                     "play" => "Putar / jeda", "next" => "Berikutnya",
-                                    "prev" => "Sebelumnya", _ => "Tutup PiP",
+                                    "prev" => "Sebelumnya",
+                                    "lyrics" => if pip_lyrics {
+                                        "Sembunyikan lirik"
+                                    } else { "Tampilkan lirik" },
+                                    _ => "Tutup PiP",
                                 });
                             if resp.hovered() { p.circle_filled(c, 19.0, pal2.card2); }
-                            icon(&p, ic, c, 20.0, pal2.text);
+                            icon(&p, ic, c, 20.0, col);
                             if resp.clicked() { *action = Some(name); }
                         };
-                        btn(ui, Pos2::new(cx - 52.0, cy), Ic::Prev, "prev", &mut action);
+                        btn(ui, Pos2::new(cx - 52.0, cy), Ic::Prev, "prev", pal2.text, &mut action);
                         // play/pause morph sederhana di PiP
                         let resp = ui.interact(Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(44.0)),
                             egui::Id::new("pip-play"), Sense::click()).on_hover_text("Putar / jeda");
@@ -7613,8 +8527,19 @@ impl App {
                         icon(&p, if st.playing { Ic::Pause } else { Ic::Play },
                             Pos2::new(cx, cy), 20.0, Color32::BLACK);
                         if resp.clicked() { action = Some("play"); }
-                        btn(ui, Pos2::new(cx + 52.0, cy), Ic::Next, "next", &mut action);
-                        btn(ui, Pos2::new(full.right() - 26.0, full.top() + 26.0), Ic::X, "close", &mut action);
+                        btn(ui, Pos2::new(cx + 52.0, cy), Ic::Next, "next", pal2.text, &mut action);
+                        // tampil/sembunyi lirik (pilihan disimpan di store)
+                        let lyr_c = Pos2::new(full.right() - 62.0, full.top() + 26.0);
+                        if pip_lyrics {
+                            p.circle_filled(lyr_c, 19.0,
+                                Color32::from_rgba_unmultiplied(
+                                    pal2.accent.r(), pal2.accent.g(),
+                                    pal2.accent.b(), 48));
+                        }
+                        btn(ui, lyr_c, Ic::Mic, "lyrics",
+                            if pip_lyrics { pal2.accent } else { pal2.muted },
+                            &mut action);
+                        btn(ui, Pos2::new(full.right() - 26.0, full.top() + 26.0), Ic::X, "close", pal2.text, &mut action);
                     });
             });
         if let Some(pos) = new_pos {
@@ -7628,6 +8553,10 @@ impl App {
             Some("play") => self.toggle_play(),
             Some("next") => self.next_track(false),
             Some("prev") => self.prev_track(),
+            Some("lyrics") => {
+                self.store.pip_lyrics = !self.store.pip_lyrics;
+                self.store.save();
+            }
             Some("close") => { self.pip_open = false; self.store.save(); }
             _ => {}
         }
@@ -8019,7 +8948,8 @@ impl eframe::App for App {
                 "browse" => !self.browse_loading && self.demo_browse_opened
                     && (self.browse.as_ref().map(|b| !b.tracks.is_empty() || !b.sections.is_empty())
                         .unwrap_or(false) || self.frame > 700),
-                "lyrics" => !self.lyrics_loading,
+                "lyrics" | "lyrics-candidates" | "pip" | "pip-lyrics-on"
+                | "pip-lyrics-off" => !self.lyrics_loading,
                 "search" => !self.search_loading && !self.search_entities.is_empty(),
                 "share" => self.share_state.as_ref().map(|x| x.ready).unwrap_or(false),
                 _ => true,
@@ -8172,5 +9102,129 @@ fn main() {
     if let Err(e) = result {
         eprintln!("AdiPlay-Native gagal start: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests_v323 {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn version_dari_judul_dan_meta() {
+        assert_eq!(version_of_title("Saranghae (Live)"), "live");
+        assert_eq!(version_of_title("Sewu Kutho - Remix"), "remix");
+        assert_eq!(version_of_title("Bento (Versi Akustik)"), "acoustic");
+        assert_eq!(version_of_title("Alive and Well"), "");
+        assert_eq!(version_of_title("Kembang Kenangan"), "");
+        let meta = lyric_meta_of_value(&json!({
+            "videoId": "abc", "title": "Lagu (Live)",
+            "album": {"name": "Album Senja", "browseId": "MPRE1"},
+            "lyricsBrowseId": "MPLYt-xyz"
+        }));
+        assert_eq!(meta.lyrics_browse_id, "MPLYt-xyz");
+        assert_eq!(meta.album, "Album Senja");
+        assert_eq!(meta.version, "live");
+        // browseId album bukan lyricsBrowseId
+        let meta2 = lyric_meta_of_value(&json!({"browseId": "MPRE1"}));
+        assert!(meta2.lyrics_browse_id.is_empty());
+    }
+
+    #[test]
+    fn collect_meta_dari_respons_api() {
+        let v = json!({"sections": [{"items": [
+            {"videoId": "v1", "title": "Satu",
+             "album": {"name": "Alb A", "browseId": "MPRE1"}},
+            {"track": {"id": "v2", "title": "Dua (Remix)"},
+             "album": "Alb B"}
+        ]}]});
+        let mut out = HashMap::new();
+        collect_track_metas(&v, &mut out);
+        assert_eq!(out["v1"].album, "Alb A");
+        assert_eq!(out["v2"].album, "Alb B");
+        assert_eq!(out["v2"].version, "remix");
+    }
+
+    #[test]
+    fn kandidat_parse_terpilih_dan_selisih() {
+        let v = json!({
+            "source": "LRCLIB",
+            "candidates": [
+                {"fingerprint": "fp1", "source": "LRCLIB", "title": "Satu",
+                 "artist": "Artis", "album": "Alb", "duration": 214,
+                 "syncedLyrics": "[00:01.00]halo"},
+                {"source": "NetEase", "title": "Satu (Live)",
+                 "artist": "Artis", "duration": "3:46",
+                 "plainLyrics": "halo live"},
+                {"fingerprint": "fp1", "source": "LRCLIB", "title": "Satu",
+                 "duration": 214},
+                {"fingerprint": "fp3", "source": "Textyl",
+                 "version": "original", "durationDiff": -40.0,
+                 "synced": true, "plain": false, "selected": false,
+                 "rejected": "durasi mustahil", "note": "selisih besar"}
+            ]
+        });
+        let cands = lyric_candidates_of(&v);
+        assert_eq!(cands.len(), 3); // dedupe fingerprint
+        assert_eq!(cands[0].fingerprint, "fp1");
+        assert!(cands[0].has_embedded());
+        assert_eq!(cands[1].version, "live");
+        assert!(cands[1].fingerprint.starts_with("fp-"));
+        assert_eq!(cands[1].diff(214.0), Some(12.0));
+        assert_eq!(fmt_dur_diff(12.0), "+12,0 dtk");
+        assert_eq!(fmt_dur_diff(-5.0), "−5,0 dtk");
+        assert_eq!(fmt_dur_diff(0.0), "durasi sama");
+        // terpilih dari kecocokan sumber, lalu flag/id eksplisit menang
+        assert!(cands[2].has_synced && !cands[2].has_plain);
+        assert_eq!(cands[2].rejected, "durasi mustahil");
+        assert_eq!(cands[2].diff(214.0), Some(-40.0));
+        assert_eq!(selected_candidate_idx(&cands, &v, "LRCLIB"), Some(0));
+        let v2 = json!({"selectedCandidateId": cands[1].fingerprint});
+        assert_eq!(selected_candidate_idx(&cands, &v2, "LRCLIB"), Some(1));
+    }
+
+    #[test]
+    fn lyrics_path_kirim_meta_dan_pilihan() {
+        let meta = TrackLyricMeta {
+            lyrics_browse_id: "MPLYt-1".into(),
+            album: "Album Senja".into(), version: "live".into(),
+        };
+        let p = lyrics_path("Satu (Live)", "Artis", 214.0, "vid1",
+            &meta, Some("fp1"), -0.5,
+            &[("fp1".to_string(), -0.5), ("fp2".to_string(), 1.2)], None);
+        for part in ["lyricsBrowseId=MPLYt-1", "browseId=MPLYt-1",
+                     "album=Album%20Senja", "version=live",
+                     "candidate=fp1", "candidateId=fp1",
+                     "fingerprint=fp1", "offset=-0.5", "duration=214",
+                     "candidateOffsets=fp1%3A-0.5%2Cfp2%3A1.2"] {
+            assert!(p.contains(part), "missing {} in {}", part, p);
+        }
+        // tanpa metadata/pilihan: tidak ada parameter kosong
+        let p2 = lyrics_path("Satu", "Artis", 200.0, "vid2",
+            &TrackLyricMeta::default(), None, 0.0, &[], Some(123));
+        assert!(!p2.contains("lyricsBrowseId"));
+        assert!(!p2.contains("album="));
+        assert!(!p2.contains("candidate="));
+        assert!(p2.contains("retry=123"));
+    }
+
+    #[test]
+    fn pip_hanya_baris_aktif_dan_berikutnya() {
+        let lyrics = vec![
+            (0.0, "baris satu".to_string()),
+            (4.0, "".to_string()),
+            (8.0, "baris dua".to_string()),
+            (12.0, "baris tiga".to_string()),
+        ];
+        assert_eq!(pip_lyric_lines(&lyrics, &[], 9.0),
+            ("baris dua".to_string(), "baris tiga".to_string()));
+        assert_eq!(pip_lyric_lines(&lyrics, &[], 99.0),
+            ("baris tiga".to_string(), String::new()));
+        let plain = vec!["polos satu".to_string(), "polos dua".to_string(),
+                         "polos tiga".to_string()];
+        assert_eq!(pip_lyric_lines(&[], &plain, 0.0),
+            ("polos satu".to_string(), "polos dua".to_string()));
+        assert_eq!(pip_lyric_lines(&[], &[], 0.0),
+            (String::new(), String::new()));
     }
 }

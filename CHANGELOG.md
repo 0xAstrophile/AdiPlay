@@ -4,6 +4,29 @@ All notable changes to AdiPlay are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.3] - 2026-12-25
+
+### Added
+
+- **Layered lyrics matching** — the existing LRCLIB / YouTube Music /
+  NetEase / Textyl / lyrics.ovh system remains the fallback. Manual
+  YouTube captions are layered in only for missing, live/remix/cover/
+  sped-up, or duration-risk tracks; filtered automatic captions and
+  YouTube Music `lyricsBrowseId` fill remaining gaps.
+- **Lyrics not right?** candidate picker with source, version, and
+  duration difference; choices and timing offsets are saved per track
+  and per candidate.
+- **PiP compact lyrics** — a show/hide toggle in the floating window
+  displays only the active line plus the next line, never the full
+  lyrics view. The choice is remembered.
+
+### Fixed
+
+- LRCLIB normally uses at most two requests, retries rate limits with
+  a pause, and never caches a rate-limited empty result as "no lyrics".
+- Version-, duration-, and album-aware matching rejects impossible
+  candidates while keeping the legacy path available behind a flag.
+
 ## [3.2.2] - 2026-12-25
 
 ### Added

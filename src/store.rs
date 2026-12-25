@@ -346,6 +346,21 @@ pub struct Store {
     /// Sidik jari sertifikat Chromecast terakhir (TOFU), per host.
     #[serde(default)]
     pub cast_fingerprints: BTreeMap<String, String>,
+
+    // ---- v3.2.3: kandidat lirik + lirik di PiP ----
+    /// Tampilkan baris lirik aktif + berikutnya di jendela melayang
+    /// (PiP). Default mati: PiP tetap bersih seperti sebelumnya.
+    #[serde(default)]
+    pub pip_lyrics: bool,
+    /// Pilihan kandidat lirik per videoId: fingerprint kandidat yang
+    /// dipilih pengguna lewat "Lirik tidak pas?". Kosong = otomatis.
+    #[serde(default)]
+    pub lyric_choices: BTreeMap<String, String>,
+    /// Offset timing per kandidat, kunci "<videoId>|<fingerprint>".
+    /// Terpisah dari `lyric_offsets` (per lagu, warisan lama) supaya
+    /// mengganti kandidat tidak mewarisi geseran kandidat lain.
+    #[serde(default)]
+    pub lyric_candidate_offsets: BTreeMap<String, f32>,
 }
 fn def_true() -> bool { true }
 fn def_vol() -> f32 { 1.0 }
@@ -377,7 +392,9 @@ impl Default for Store {
             theme_name: String::new(), relay_url: String::new(),
             discord_enabled: false, discord_client_id: String::new(),
             discord_large_image: String::new(), lastfm_enabled: false,
-            cast_fingerprints: BTreeMap::new() }
+            cast_fingerprints: BTreeMap::new(),
+            pip_lyrics: false, lyric_choices: BTreeMap::new(),
+            lyric_candidate_offsets: BTreeMap::new() }
     }
 }
 
@@ -762,6 +779,64 @@ impl Store {
         v
     }
 
+    // ---- v3.2.3: pilihan kandidat lirik + offset per fingerprint ----
+    /// Fingerprint kandidat lirik pilihan pengguna untuk lagu ini.
+    pub fn lyric_choice(&self, video_id: &str) -> Option<&str> {
+        self.lyric_choices.get(video_id).map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    }
+    /// Simpan pilihan kandidat per videoId. Fingerprint kosong =
+    /// hapus pilihan (kembali otomatis).
+    pub fn set_lyric_choice(&mut self, video_id: &str, fingerprint: &str) {
+        if video_id.is_empty() { return; }
+        if fingerprint.trim().is_empty() {
+            self.lyric_choices.remove(video_id);
+        } else {
+            self.lyric_choices.insert(video_id.to_string(),
+                fingerprint.trim().to_string());
+        }
+    }
+    fn lyric_candidate_offset_key(video_id: &str, fingerprint: &str) -> String {
+        format!("{}|{}", video_id, fingerprint)
+    }
+    /// Offset efektif untuk satu kandidat. Urutan: offset khusus
+    /// kandidat itu; bila belum ada dan kandidat ini memang pilihan
+    /// tersimpan (atau belum ada pilihan sama sekali, mis. kandidat
+    /// bawaan server), offset per-lagu warisan lama berlaku supaya
+    /// timing tidak melompat; kandidat lain mulai dari offset global,
+    /// bukan mewarisi geseran kandidat sebelumnya.
+    pub fn lyric_offset_for(&self, video_id: &str,
+                            fingerprint: Option<&str>) -> f32 {
+        if let Some(fp) = fingerprint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let key = Self::lyric_candidate_offset_key(video_id, fp);
+            if let Some(v) = self.lyric_candidate_offsets.get(&key) {
+                return *v;
+            }
+            return match self.lyric_choice(video_id) {
+                None => self.lyric_offset(video_id),
+                Some(chosen) if chosen == fp => self.lyric_offset(video_id),
+                Some(_) => self.lyric_offset_global,
+            };
+        }
+        self.lyric_offset(video_id)
+    }
+    /// Simpan offset untuk kandidat tertentu (dibulatkan 0,1 dtk,
+    /// di-clamp ±30 dtk seperti batas API). Tanpa fingerprint,
+    /// perilaku lama persis (`set_lyric_offset`).
+    pub fn set_lyric_offset_for(&mut self, video_id: &str,
+                                fingerprint: Option<&str>, secs: f32) -> f32 {
+        let fp = fingerprint.map(|s| s.trim()).filter(|s| !s.is_empty());
+        match fp {
+            Some(fp) if !video_id.is_empty() => {
+                let v = ((secs * 10.0).round() / 10.0).clamp(-30.0, 30.0);
+                let key = Self::lyric_candidate_offset_key(video_id, fp);
+                self.lyric_candidate_offsets.insert(key, v);
+                v
+            }
+            _ => self.set_lyric_offset(video_id, secs),
+        }
+    }
+
     /// True bila belum ada data user sama sekali (syarat migrasi otomatis).
     pub fn is_empty_library(&self) -> bool {
         self.favorites.is_empty() && self.playlists.is_empty()
@@ -859,6 +934,43 @@ mod tests {
         s.speed = 2.0;
         assert_eq!(s.cycle_speed(), 0.5);
         assert_eq!(s.set_sleep_minutes(999), 240);
+    }
+    #[test]
+    fn lyric_choice_and_candidate_offsets_v323() {
+        // store lama tanpa field v3.2.3 tetap terbaca, PiP lirik mati
+        let old: Store = serde_json::from_str("{}").unwrap();
+        assert!(!old.pip_lyrics);
+        assert!(old.lyric_choices.is_empty());
+        assert!(old.lyric_candidate_offsets.is_empty());
+
+        let mut s = Store::default();
+        s.pip_lyrics = true;
+        // offset warisan per lagu untuk kandidat bawaan
+        s.set_lyric_offset("vid1", 1.2);
+        assert_eq!(s.lyric_offset_for("vid1", Some("fp-a")), 1.2);
+        // pilih kandidat lain: mulai dari global (1,2 dari set lama),
+        // bukan offset khusus kandidat sebelumnya
+        s.set_lyric_offset_for("vid1", Some("fp-a"), 2.04);
+        assert_eq!(s.lyric_offset_for("vid1", Some("fp-a")), 2.0);
+        assert_eq!(s.lyric_offset_for("vid1", Some("fp-b")), 1.2);
+        s.set_lyric_choice("vid1", "fp-b");
+        assert_eq!(s.lyric_choice("vid1"), Some("fp-b"));
+        // offset kandidat b terpisah dan tidak menggeser kandidat a
+        s.set_lyric_offset_for("vid1", Some("fp-b"), -0.56);
+        assert_eq!(s.lyric_offset_for("vid1", Some("fp-b")), -0.6);
+        assert_eq!(s.lyric_offset_for("vid1", Some("fp-a")), 2.0);
+        // clamp ±30 dan pilihan kosong = kembali otomatis
+        assert_eq!(s.set_lyric_offset_for("vid1", Some("fp-b"), 99.0), 30.0);
+        s.set_lyric_choice("vid1", "");
+        assert_eq!(s.lyric_choice("vid1"), None);
+        // roundtrip JSON memuat field baru persis namanya
+        let out = serde_json::to_string(&s).unwrap();
+        for k in ["pip_lyrics", "lyric_choices", "lyric_candidate_offsets"] {
+            assert!(out.contains(&format!("\"{}\"", k)), "missing {}", k);
+        }
+        let back: Store = serde_json::from_str(&out).unwrap();
+        assert!(back.pip_lyrics);
+        assert_eq!(back.lyric_offset_for("vid1", Some("fp-a")), 2.0);
     }
     #[test]
     fn download_progress_meta() {
