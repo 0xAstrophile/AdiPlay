@@ -4,7 +4,7 @@
 
 # AdiPlay
 
-**A lightweight native desktop music player — no ads, no login, no WebView.**
+**A lightweight native music player for Windows and Android — no ads, no login, no WebView.**
 
 Built in Rust with egui, rodio, and symphonia. One small executable,
 streaming playback that starts fast, synced lyrics, offline downloads,
@@ -12,7 +12,7 @@ and a Spotify-inspired interface that stays smooth on modest hardware.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-native-orange.svg)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue.svg)](#installation)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-blue.svg)](#installation)
 
 [Download](#installation) · [Features](#features) · [Screenshots](#screenshots) ·
 [Build from source](#building-from-source) · [Changelog](CHANGELOG.md) ·
@@ -24,7 +24,8 @@ and a Spotify-inspired interface that stays smooth on modest hardware.
 
 ## About
 
-AdiPlay is a native desktop music player for Windows and Linux. It plays
+AdiPlay is a native music player for Windows and Linux, with a companion
+Android APK that shares the same layered streaming core. It plays
 music streamed from YouTube Music's public catalog **without an account and
 without ads**, and wraps it in a familiar, modern player interface: home
 feed, search, charts, library, queue, full-screen synced lyrics, and a
@@ -131,6 +132,14 @@ uploaded anywhere, and there is no account to create.
   <em>Share card (1080×1350 PNG)</em>
 </p>
 
+### Android
+
+| Home | Search | Library |
+| --- | --- | --- |
+| ![Android Home](docs/screenshots/android/home.png) | ![Android Search](docs/screenshots/android/search.png) | ![Android Library](docs/screenshots/android/library.png) |
+| **Now Playing** | **Lyrics** | |
+| ![Android Now Playing](docs/screenshots/android/now-playing.png) | ![Android Lyrics](docs/screenshots/android/lyrics.png) | |
+
 ## Installation
 
 Download the latest build from
@@ -167,6 +176,16 @@ Download the portable `.zip` (or the single `AdiPlay-Native.exe`) from the
 latest release, extract it anywhere, and run `AdiPlay-Native.exe`. No
 installation and no WebView2 runtime required. Your library is still stored
 under `%LOCALAPPDATA%\AdiPlay-Native` so it survives moving the executable.
+
+### Android
+
+Download `AdiPlay-v3.1.3.apk` from the latest release and install it
+(allow installs from your browser/file manager when Android asks). The APK
+is the companion Android build: home, search, library, now playing, synced
+lyrics, queue, downloads, favorites, playlists, sleep timer, voice search,
+and a home-screen widget, with the same layered stream resolver as the
+desktop app. It installs over earlier AdiPlay APKs without removing your
+library.
 
 ### Linux
 
